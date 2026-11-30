@@ -8,8 +8,6 @@ from contextvars import ContextVar
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from typing import Any
-
     from vllm.inputs import EngineInput
     from vllm.lora.request import LoRARequest
     from vllm.outputs import RequestOutput
@@ -50,7 +48,7 @@ def beam_search_dispatch(
     from vllm_gr.entrypoints.openai.serving_engine import beam_search
 
     require_beam_config(getattr(self.engine_client, "vllm_config", None))
-    trie_kwargs: dict[str, Any] = {} if trie_ids is None else {"trie_ids": trie_ids}
+    trie_kwargs = {} if trie_ids is None else {"trie_ids": trie_ids}
     if priority is not None:
         from vllm.platforms import current_platform
 
