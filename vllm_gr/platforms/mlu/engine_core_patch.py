@@ -51,12 +51,11 @@ def is_mlu_engine_core_entry_installed() -> bool:
     return EngineCoreProc.run_engine_core is run_mlu_engine_core
 
 
-def install_mlu_engine_core_entry() -> int:
+def install_mlu_engine_core_entry() -> None:
     """Reassert the picklable MLU entrypoint after native plugins/configuration."""
     from vllm.platforms import current_platform
     from vllm.v1.engine.core import EngineCoreProc
 
     if current_platform.device_type != "mlu" or is_mlu_engine_core_entry_installed():
-        return 0
+        return
     EngineCoreProc.run_engine_core = staticmethod(run_mlu_engine_core)
-    return 1
