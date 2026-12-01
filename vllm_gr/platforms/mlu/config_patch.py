@@ -35,7 +35,7 @@ def install_mlu_config_filter() -> int:
         if len(filtered) == len(additional):
             return original(vllm_config)
         # Match Ascend's scoped filter: retain the engine config identity and
-        # restore the exact mapping used for GR serialization and plan binding.
+        # restore the exact mapping used for GR serialization and Beam limits.
         vllm_config.additional_config = filtered
         try:
             return original(vllm_config)

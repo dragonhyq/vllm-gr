@@ -3,6 +3,7 @@
 """Host contracts for native request lifetime in the eager MLU Beam adapter."""
 
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -11,6 +12,7 @@ from vllm.v1.core.sched.output import SchedulerOutput
 
 from vllm_gr.v1.beam.dispatch import (
     GR_RETIRE_OUTPUT_ATTR,
+    GR_STAGE_OUTPUT_ATTR,
     GR_WORKER_RESULT_ATTR,
     GRRetireMetadata,
 )
@@ -19,10 +21,10 @@ from vllm_gr.v1.worker.mlu import beam_stage_runner as mlu
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
 
-def make_worker():
+def make_worker() -> SimpleNamespace:
     live = {"unrelated-request"}
 
-    def finish(scheduled):
+    def finish(scheduled: Any) -> None:
         live.difference_update(scheduled.finished_req_ids)
 
     worker = SimpleNamespace(
@@ -36,7 +38,13 @@ def make_worker():
     return worker
 
 
-def make_owner(worker, monkeypatch, request_ids, *, terminal):
+def make_owner(
+    worker: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    request_ids: tuple[str, ...],
+    *,
+    terminal: bool,
+) -> Any:
     owner = mlu.MLUEagerBeamStageRunner(worker)
     owner.logits = torch.zeros((len(request_ids), 4))
     owner.pending = SimpleNamespace(
@@ -61,15 +69,18 @@ def make_owner(worker, monkeypatch, request_ids, *, terminal):
     )
     monkeypatch.setattr(owner, "_terminal_result", lambda: object())
 
-    def drain():
+    def drain() -> None:
         owner.closed = True
 
     monkeypatch.setattr(owner, "close", drain)
     return owner
 
 
-@pytest.mark.parametrize("batch_size", [1, 4])
-def test_terminal_results_release_native_capacity_before_acknowledging(monkeypatch, batch_size):
+@pytest.mark.parametrize("batch_size", [1, 4])  # type: ignore[misc]
+def test_terminal_results_release_native_capacity_before_acknowledging(
+    monkeypatch: pytest.MonkeyPatch,
+    batch_size: int,
+) -> None:
     worker = make_worker()
     # Keep an unrelated resident request while repeatedly reusing every
     # batch member's slot. A missing cleanup fails on the next iteration.
@@ -90,7 +101,7 @@ def test_terminal_results_release_native_capacity_before_acknowledging(monkeypat
     assert worker.finish_requests.call_count == 5
 
 
-def test_nonterminal_result_keeps_native_request(monkeypatch):
+def test_nonterminal_result_keeps_native_request(monkeypatch: pytest.MonkeyPatch) -> None:
     worker = make_worker()
     worker.live.add("native")
     owner = make_owner(worker, monkeypatch, ("native",), terminal=False)
@@ -100,8 +111,10 @@ def test_nonterminal_result_keeps_native_request(monkeypatch):
     worker.finish_requests.assert_not_called()
 
 
-@pytest.mark.parametrize("request_ids", [("native",), ("native-0", "native-1", "native-2")])
-def test_explicit_retirement_uses_native_id_without_mutating_scheduler_frame(request_ids):
+@pytest.mark.parametrize("request_ids", [("native",), ("native-0", "native-1", "native-2")])  # type: ignore[misc]
+def test_explicit_retirement_uses_native_id_without_mutating_scheduler_frame(
+    request_ids: tuple[str, ...],
+) -> None:
     worker = make_worker()
     worker.live.update(request_ids)
     owner = SimpleNamespace(
@@ -120,3 +133,25 @@ def test_explicit_retirement_uses_native_id_without_mutating_scheduler_frame(req
     assert mlu.execute_retirement(worker, scheduled) is first
     worker.finish_requests.assert_called_once()
     owner.close.assert_called_once()
+
+
+def test_reload_waits_for_mlu_stage_sampling() -> None:
+    from vllm_gr.v1.worker.mlu.model_runner_patch import _guard_execute, _guard_sample
+    from vllm_gr.v1.worker.runner import load_gr_model
+
+    owner = SimpleNamespace(
+        closed=False,
+        pending=object(),
+        execution_error=None,
+        execute=Mock(return_value=None),
+        sample=Mock(return_value="sampled"),
+    )
+    worker = SimpleNamespace(_gr_ready=True, _gr_mlu_stage_runner=owner)
+    scheduled = SimpleNamespace(**{GR_STAGE_OUTPUT_ATTR: object()})
+    _guard_execute(Mock())(worker, scheduled)
+    load_native = Mock()
+    with pytest.raises(RuntimeError, match="before model reload"):
+        load_gr_model(load_native)(worker)
+    load_native.assert_not_called()
+    assert _guard_sample(Mock())(worker) == "sampled"
+    assert worker._gr_pending_stage_sample is False

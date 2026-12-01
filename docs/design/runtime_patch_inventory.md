@@ -10,7 +10,7 @@ rationale for each hook is in [runtime patches](module/runtime_patches.md).
 
 | Field | Meaning |
 | --- | --- |
-| Scope and backend ID | `core` patches are owned by `vllm_gr`; `backend` patches are declared by one provider. |
+| Scope and backend ID | `core` patches are owned by `vllm_gr`; `backend` patches are attributed to the shipped platform class that owns each inventoried hook. |
 | Owner and installer | The module that owns the behavior and the callable that installs it. |
 | Risk | `critical` hooks can change upstream control flow or wire values; `high` hooks change scheduling, loading or device setup; `medium` hooks are bounded adapters. |
 | Process roles | Processes that must install or verify the hook. |
@@ -25,31 +25,12 @@ Owner: `vllm_gr/plugin.py`
 
 Installer: `vllm_gr.plugin.register`
 
+The plugin discovers an independent `current_gr_platform`. A narrow selector
+bridge handles GR CUSTOM for the current engine and delegates to that platform's
+`get_gr_attention_backend_cls`. Native `current_platform` and the CUSTOM
+registry remain unchanged. Engine-dependent selections bypass the native cache.
+
 Risk: `high`; process roles: `main`, `engine_core`, `worker`
-
-### GR-PATCH-001 — CUSTOM Attention Selector Compatibility
-
-Scope: `core`; backend ID: `null`
-
-Owner: `vllm_gr/v1/attention/selector_patch.py`
-
-Installer: `vllm_gr.v1.attention.selector_patch.apply_custom_attention_backend_patch`
-
-Risk: `critical`; process roles: `engine_core`, `worker`
-
-MLU accepts vLLM 0.33's `_run_kv_cache_dtype` keyword and forwards it to the
-native fallback selector to preserve its cache key. CUDA/NPU retain the older
-signature. CUSTOM selection still resolves the GR backend and propagates errors.
-
-### GR-PATCH-002 — NPUWorker Initialization Hook
-
-Scope: `backend`; backend ID: `ascend`
-
-Owner: `vllm_gr/v1/worker/npu/startup_patch.py`
-
-Installer: `vllm_gr.v1.worker.npu.startup_patch.patch_npu_worker_init_device`
-
-Risk: `high`; process roles: `worker`
 
 ### GR-PATCH-003 — FlatLogprobs Fast Append Override
 
@@ -70,12 +51,6 @@ Owner: `vllm_gr/entrypoints/openai/serving_engine.py and protocol.py`
 Installer: `vllm_gr.entrypoints.openai.beam_search_patch.patch_beam_search and patch_sampling`
 
 Risk: `high`; process roles: `api_server`
-
-On MLU, the dispatcher accepts native vLLM 0.33's `priority` argument and
-forwards it into the online request without replacing zero. The grouped
-completion path resolves priority through the native request/header helper.
-Calls without an explicit priority retain the existing arrival-based value.
-CUDA/NPU callers retain their existing behavior.
 
 ### GR-PATCH-005 — EngineArgs Configuration Override
 
@@ -127,14 +102,6 @@ Installer: `vllm_gr.v1.core.sched.scheduler_patch.apply_scheduler_patch`
 
 Risk: `critical`; process roles: `engine_core`
 
-The installer and validator also accept an explicit `scheduler_cls` for vendor
-overrides. Default calls retain the upstream module target; providers own the
-selection and validation of their concrete class.
-
-The shared admission context keeps owner selection, KV reservation and stage
-limits. It uses the default CUDA/NPU queue layout unless the concrete scheduler
-provides `_gr_admission_queue_context` for its native queue contract.
-
 ### GR-PATCH-022 — Prefix-cache hash memoization
 
 Scope: `core`; backend ID: `null`
@@ -145,49 +112,35 @@ Installer: `vllm_gr.v1.core.kv_cache_utils.apply_kv_hash_memo_patch`
 
 Risk: `high`; process roles: `engine_core`
 
-MLU accepts vLLM 0.33's optional `num_hash_lookahead_tokens` and forwards it
-to the native factory. Nonzero lookahead bypasses only the whole-chain memo;
-per-block hashing remains patched. CUDA/NPU retain the two-argument factory.
-Zero-lookahead hashing keeps the existing memo behavior.
-
-### GR-PATCH-011 — GPU ModelRunner V1/V2 Overrides
+### GR-PATCH-011 - CUDA array staging
 
 Scope: `backend`; backend ID: `cuda`
 
-Owner: `vllm_gr/v1/worker/cuda/runner_installer.py, vllm_gr/v1/worker/cuda/v1/gpu_model_runner_patch.py and vllm_gr/v1/worker/cuda/v2/gpu_model_runner_v2_patch.py`
+Owner: `vllm_gr/v1/worker/cuda/numpy_staging.py`
 
-Installer: `vllm_gr.v1.worker.model_runner_patch.apply_worker_patches`
+Installer: `vllm_gr.v1.worker.cuda.numpy_staging.install_numpy_staging`
 
-Risk: `critical`; process roles: `gpu_worker`
+`CudaGRWorker` retains native V2 buffer objects and installs bulk NumPy staging.
+The native Worker and Runner execution classes are unchanged; GR execution is
+implemented by subclasses. The staging hook preserves asynchronous transfer
+lifetime and handles received read-only arrays.
 
-### GR-PATCH-012 — NPU ModelRunner Override
+Risk: `high`; process roles: `gpu_worker`
+
+### GR-PATCH-012 - Ascend stage projection updates
 
 Scope: `backend`; backend ID: `ascend`
 
-Owner: `vllm_gr/v1/worker/npu/npu_model_runner_patch.py, vllm_gr/v1/worker/npu/stage_projection.py`
+Owner: `vllm_gr/v1/worker/npu/stage_projection.py`
 
-Installer: `vllm_gr.v1.worker.model_runner_patch.apply_worker_patches`
+Installer: `vllm_gr.v1.worker.npu.stage_projection.install_npu_stage_weight_update_hooks`
 
-Risk: `critical`; process roles: `npu_worker`
+Weight-update wrappers are installed on `AscendGRWorker`. Model loading attaches
+the fixed-address projection to each logits processor instance. Invalidation
+precedes native weight writes; refresh follows finalization and synchronization.
+Native NPU Worker and Runner execution classes are unchanged.
 
-### GR-PATCH-013 — CUSTOM Attention Backend Registration
-
-Scope: `core`; backend ID: `null`
-
-Owner: `vllm_gr/v1/attention/backends/beam_attn.py`
-
-Installer: `vllm_gr.v1.attention.backends.beam_attn register_backend decorator`
-
-Risk: `high`; process roles: `engine_core`, `worker`
-
-MLU execution belongs to `beam_attn_mlu.py`. The facade selects native TMO
-LBHNC cache views for MLU; CUDA/NPU retain their existing layouts and execution.
-The MLU adapter supports eager FP16/BF16 attention for multiple prompts in one
-Beam session and reuses vendor operations. Each prompt retains its own paged
-prefix; suffix rows use the session's request-major ordering. The attention
-adapter does not implement runner stages or graph replay.
-Device-probe evidence and remaining limits are recorded in
-[MLU compatibility tracking](mlu_compatibility_tracking.md).
+Risk: `high`; process roles: `npu_worker`
 
 ### GR-PATCH-015 — Sliced Vocabulary Projection
 
@@ -239,32 +192,7 @@ Installer: `vllm_gr.v1.worker.npu.kv_layout_patch.apply_npu_contiguous_kv_cache_
 
 Risk: `high`; process roles: `npu_worker`
 
-### GR-PATCH-023 - MLU V2 Runner Lifecycle and Eager Beam
-
-Scope: `backend`; backend ID: `mlu`
-
-Owner: `vllm_gr/v1/worker/mlu/runner_installer.py and model_runner_patch.py`
-
-Installer: `vllm_gr.v1.worker.mlu.runner_installer.install`
-
-Risk: `critical`; process roles: `main`, `engine_core`, `worker`
-
-The deferred Worker hook installs native V2 lifecycle routing and model-load
-binding on the standard MLU runner. Execute/sample wrappers now select the
-MLU eager stage adapter, while ordinary frames retain native execution. The
-adapter reuses shared dispatch validation, geometry and KV pools, plus NPU's
-Torch-only unconstrained selector. Native V2 Prefill supplies hidden states;
-MLU Decode uses existing attention operations, with vendor common metadata for
-physical Beam rows alongside GR layer metadata. Terminal output and explicit
-retirement synchronize before releasing the owner. Model reload and shutdown
-close its resources. Fixed-width, unconstrained eager execution supports one
-to eight prompts per session. Beam selection, parent histories and KV reorder
-remain independent per prompt, and terminal results preserve input order.
-The MLU runner and attention adapter own this batching; shared dispatch and
-CUDA/Ascend execution are unchanged. Real-request validation and remaining
-boundaries are recorded in [MLU tracking](mlu_compatibility_tracking.md).
-
-### GR-PATCH-024 - MLU additional_config Filter
+### GR-PATCH-024 - MLU additional_config filter
 
 Scope: `backend`; backend ID: `mlu`
 
@@ -272,30 +200,23 @@ Owner: `vllm_gr/platforms/mlu/config_patch.py`
 
 Installer: `vllm_gr.platforms.mlu.config_patch.install_mlu_config_filter`
 
+MLUGRPlatform.prepare_gr_engine before native configuration, MLU EngineCore entry, and MLUGRWorker construction in spawned processes.
+
 Risk: `medium`; process roles: `main`, `engine_core`, `worker`
 
-The provider installs a scoped filter before vendor configuration initialization.
-Only GR-owned keys are excluded during the native call; the original mapping is
-restored on success and failure. Unknown vendor settings still fail validation.
-
-### GR-PATCH-025 - MLU EngineCore Startup Order
+### GR-PATCH-025 - MLU EngineCore process entry
 
 Scope: `backend`; backend ID: `mlu`
 
-Owner: `vllm_gr/platforms/mlu/config.py and engine_core_patch.py`
+Owner: `vllm_gr/platforms/mlu/platform.py and engine_core_patch.py`
 
 Installer: `vllm_gr.platforms.mlu.engine_core_patch.install_mlu_engine_core_entry`
 
+MLUGRPlatform.check_and_update_gr_config reasserts the process entrypoint after native configuration; the spawned entry loads vendor replacements and validates the shared and MLU child plan before construction.
+
 Risk: `high`; process roles: `main`, `engine_core`
 
-MLU configuration finalization selects a module-level, picklable process entry.
-The child loads vendor replacements before general plugins, installs and
-validates the GR child plan, verifies that GR wraps the vendor initializer,
-and delegates to the vendor entrypoint. Repeated finalization repairs an
-overwritten entrypoint. It does not initialize an engine twice or synthesize
-individual vendor fields.
-
-### GR-PATCH-026 - MLU NumPy Token Staging
+### GR-PATCH-026 - MLU NumPy staging
 
 Scope: `backend`; backend ID: `mlu`
 
@@ -303,15 +224,11 @@ Owner: `vllm_gr/v1/worker/mlu/numpy_staging.py`
 
 Installer: `vllm_gr.v1.worker.mlu.numpy_staging.install_numpy_staging`
 
+MLUGRWorker.init_device before the native worker runner factory constructs MLUGRModelRunner.
+
 Risk: `high`; process roles: `worker`
 
-Deferred MLU runner installation reuses CUDA's bulk NumPy collection and native
-transfer wrapper, adding the maximum-write-length bookkeeping required by
-vendor vLLM 0.33. Native list/scalar staging and vendor device-write methods
-are preserved. Runner validation checks that the staging wrapper and its
-captured transfer binding remain installed together.
-
-### GR-PATCH-027 - MLU Selected Scheduler Beam Dispatch
+### GR-PATCH-027 - MLU selected scheduler
 
 Scope: `backend`; backend ID: `mlu`
 
@@ -319,20 +236,21 @@ Owner: `vllm_gr/platforms/mlu/scheduler_patch.py`
 
 Installer: `vllm_gr.platforms.mlu.scheduler_patch.install_mlu_scheduler_patch`
 
+MLUGRPlatform.check_and_update_gr_config and the final step of the MLU child plan after vendor plugin loading.
+
 Risk: `critical`; process roles: `main`, `engine_core`
 
-The provider resolves the scheduler from native configuration and applies the
-shared GR scheduler installer to the vendor `AsyncScheduler`. Its inherited
-vendor `schedule` algorithm is retained inside the wrapper, including the
-`throttle_prefills` argument. Configuration finalization validates the vendor
-class. The MLU Beam child plan checks this class after its four shared steps
-and repairs missing hooks. Beam on MLU requires the vendor `AsyncScheduler`.
+### GR-PATCH-028 - MLU vLLM 0.33 attention selector
 
-The same installer binds and validates an MLU admission queue context. It filters
-`waiting` and `kv_holding_waiting`, plus the visible `deferred_waiting` count,
-while preserving native mutations and restoring the original collections on
-success or failure. This supports the vendor v0.33 queue layout without adding
-a fake `skipped_waiting` queue or changing CUDA/NPU's default context.
+Scope: `backend`; backend ID: `mlu`
+
+Owner: `vllm_gr/platforms/mlu/attention.py`
+
+Installer: `vllm_gr.platforms.mlu.attention.install_mlu_attention_selector`
+
+MLUGRPlatform.prepare_gr_engine after the shared GR attention selector is installed.
+
+Risk: `high`; process roles: `main`, `engine_core`, `worker`
 
 ## Retired patches
 
@@ -345,3 +263,7 @@ installer and no entry in the checked list above.
 | `GR-PATCH-014` | `LMCache RequestTracker, ReqMeta, and LMCacheConnectorV1Impl` | Experimental LMCache integration removed; no supported version pin or vLLM 0.30 validation |
 | `GR-PATCH-017` | `NPUWorker.profile_memory in vllm_ascend.worker.worker or vllm_ascend.worker.worker_v1` | Removal condition met by the 0.30 upgrade; vllm-ascend 0.30.0rc2 replaced profile_memory with log_memory_stats, which reads the two allocator counters directly, and the installer found no native method to wrap on that runtime |
 | `GR-PATCH-020` | `vllm.config.ModelConfig.maybe_untie_word_embeddings` | Model-specific tied-embedding compatibility was retired with its deployment recipe |
+
+| `GR-PATCH-002` | `NPUWorker.init_device` | Replaced by direct initialization in the `AscendGRWorker` subclass |
+
+| `GR-PATCH-023` | `MLUWorker.init_device` and native runner lifecycle | Replaced by `MLUGRWorker` and `MLUGRModelRunner` subclasses using the native runner factory |
