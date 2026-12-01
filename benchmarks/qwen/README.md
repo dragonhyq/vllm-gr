@@ -21,10 +21,18 @@ python benchmarks/qwen/benchmark_mlu_batch.py \
 ```
 
 Use `--mode greedy` for native greedy decoding or `--mode native-beam` for
-native vLLM Beam search. The script uses eager execution, 32 logical request
+native vLLM Beam search. The default is eager execution. The script uses 32 logical request
 slots, a 16384-token Prefill budget, and 90% device memory utilization. GR
 forms one 32-prompt session; its width-three Decode has 96 physical rows.
 Model loading and warmups are excluded from median end-to-end latency.
+
+To capture and replay the Qwen3 GR decode forward and logits projection, add
+`--decode-graph` to the GR Beam command above. The script sets
+`VLLM_V1_COMPILE=1` so vllm-mlu 0.18 honors the explicit native compilation
+and graph settings. Prefill, Beam selection and KV parent
+reordering run eagerly. The first decode of each new geometry captures once.
+Repeated calls with the same prompt lengths, Beam width and output length
+reuse the latest graph. Use a separate output directory for each mode.
 
 The workload uses identical prompts containing token ID 1, with prefix
 caching enabled. These are warmed-cache measurements, not natural-language

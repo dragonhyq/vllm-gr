@@ -29,7 +29,12 @@ def main():
     parser.add_argument("--iterations", type=int, default=5)
     parser.add_argument("--cases", nargs="+", default=["300:50", "400:100", "500:150"])
     parser.add_argument("--memory-utilization", type=float, default=0.9)
+    parser.add_argument(
+        "--decode-graph", action="store_true", help="Capture the MLU GR decode forward"
+    )
     args = parser.parse_args()
+    if args.decode_graph and args.mode != "gr-beam":
+        parser.error("--decode-graph requires --mode gr-beam")
     cases = [tuple(map(int, case.split(":"))) for case in args.cases]
     if (
         args.iterations < 1
@@ -37,6 +42,11 @@ def main():
         or any(len(case) != 2 or min(case) < 1 for case in cases)
     ):
         parser.error("require positive lengths/iterations and nonnegative warmup")
+
+    if args.decode_graph:
+        # Let vllm-mlu honor compilation_config instead of forcing its native
+        # decode graph. The GR runner owns the graph measured by this mode.
+        os.environ["VLLM_V1_COMPILE"] = "1"
 
     import torch
     from vllm import LLM, SamplingParams
@@ -62,16 +72,19 @@ def main():
     if args.mode == "gr-beam":
         engine_kwargs.update(
             attention_backend="CUSTOM",
+            enforce_eager=not args.decode_graph,
             gr=dict(
                 beam_width=[args.beam_width],
                 candidate_width=[args.beam_width],
                 max_decode_steps=max(c[1] for c in cases),
                 beam_batch_sizes=[args.batch_size],
-                beam_graph_enabled=False,
+                beam_graph_enabled=args.decode_graph,
                 prefill_graph_enabled=False,
                 constraint_mode="none",
             ),
         )
+    if args.decode_graph:
+        engine_kwargs["compilation_config"] = {"mode": 0, "cudagraph_mode": "NONE"}
     metadata = dict(
         arguments={**vars(args), "output": str(args.output)},
         engine_kwargs=engine_kwargs,
@@ -82,7 +95,12 @@ def main():
         },
         environment={
             name: os.environ.get(name)
-            for name in ("CN_VISIBLE_DEVICES", "VLLM_USE_V2_MODEL_RUNNER", "PYTHONPATH")
+            for name in (
+                "CN_VISIBLE_DEVICES",
+                "VLLM_USE_V2_MODEL_RUNNER",
+                "VLLM_V1_COMPILE",
+                "PYTHONPATH",
+            )
         },
         workload="identical token-ID 1 prompts; prefix caching enabled; warmed per case",
         timing="synchronized wall clock around full offline API including output materialization",

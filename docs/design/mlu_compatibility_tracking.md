@@ -2,7 +2,8 @@
 
 For the later 2026-11-27 recommendation-quality and mathematical checks, see
 [MLU OneRec quality validation](mlu_onerec_quality.md). The entries below retain
-their original revision and scope.
+their original revision and scope. For Qwen3 decode graph support and matched
+Beam timings, see [Qwen3 MLU decode graphs](#qwen3-mlu-decode-graphs).
 
 This document tracks unchanged GR integration code that startup has reached on
 the MLU vLLM 0.33 runtime, but whose runtime behavior still needs validation.
@@ -1341,3 +1342,43 @@ base and candidate because this MLU vLLM 0.33 installation does not satisfy the
 CUDA provider's 0.30 pin. Runtime mypy checks passed for four changed source
 files; strict checks passed for the new capacity tests and updated HTTP tests.
 CUDA/Ascend accelerator execution and graph replay were not run here.
+
+## Qwen3 MLU decode graphs
+
+The MLU V2 GR runner supports graph replay for the Qwen3 decode forward and
+logits projection. Prefill, Beam selection and parent KV reordering execute
+eagerly. Captured buffers retain stable addresses. Each replay updates the
+token IDs, RoPE positions, prefix block table and suffix indices/lengths.
+The runner retains one graph for the last batch geometry. Its key includes
+the per-request prefix lengths, Beam width, suffix capacity, table width and
+native prefix KV addresses. Model loading and shutdown release the cache.
+
+On 2026-12-01, Qwen3-8B BF16 ran on one MLU580-X6 with torch 2.14.0,
+torch-mlu 1.35.1, vLLM 0.33.0 and vllm-mlu 0.18.0. Each offline
+`GRLLM.beam_search` call submitted 32 prompts to one session at width 3.
+Both modes used a 2048-token context limit, 16384-token Prefill budget, 90%
+memory fraction, prefix caching, and identical synthetic token-ID-1 prompts.
+Each median covers five synchronized calls after three warmups per shape.
+
+| Input/output tokens | Eager batch (s) | Graph batch (s) | Speedup | Eager tokens/s | Graph tokens/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 300/50 | 28.168 | 25.712 | 1.10x | 56.80 | 62.23 |
+| 400/100 | 57.258 | 52.319 | 1.09x | 55.89 | 61.16 |
+| 500/150 | 86.414 | 79.618 | 1.09x | 55.55 | 60.29 |
+
+Throughput counts one continuation per request. Each call returned all three
+ranked beams. All 24 graph calls matched their corresponding eager call at
+every generated token and rank, including cold and cached calls (2304
+sequences, 230400 generated token IDs). The eager baseline used `56053ab`, and
+only tests and documentation changed between that revision and graph work
+starting at `77e1fa9`. The offline API exposes final outputs, so TTFT and
+TPOT were unavailable. The [benchmark guide](../../benchmarks/qwen/README.md)
+documents the graph option and reproduction command.
+
+A separate four-prompt run used lengths 9, 17, 34 and 65, changed the token
+contents between calls, then repeated the original inputs. One capture served
+15 decode replays across the three calls. All 36 ranked sequences and
+cumulative log probabilities matched eager exactly. The attention math test
+also matched eager on 16 replays across eight BF16/FP16 configurations. All
+36 focused host tests passed. In 1435 device-process samples covering the
+graph benchmark and greedy control, only benchmark processes used the card.

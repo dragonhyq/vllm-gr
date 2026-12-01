@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Batched eager MLU Beam execution using native forward and Torch ops."""
+"""Batched MLU Beam execution using native forward and Torch ops."""
 
 from __future__ import annotations
 
 import math
-from contextlib import nullcontext
+from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
@@ -14,6 +14,7 @@ import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from vllm_gr.config.models import ConstraintMode, configured_constraint_mode
+from vllm_gr.logger import init_logger
 from vllm_gr.ops.npu.unconstrained_topk import select_unconstrained_candidates
 from vllm_gr.v1.beam.attention_pool import BeamAttentionPool
 from vllm_gr.v1.beam.batch_contracts import (
@@ -37,6 +38,9 @@ from vllm_gr.v1.beam.dispatch import (
     validate_dispatch_session,
 )
 from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
+from vllm_gr.v1.worker.mlu.beam_decode_graph import MLUBeamDecodeGraph
+
+logger = init_logger(__name__)
 
 
 class _PrefillMatmulMode(TorchDispatchMode):
@@ -127,7 +131,7 @@ class _RequestNormMode(TorchDispatchMode):
 
             # Native Prefill can reorder requests and has variable query
             # lengths on prefix-cache hits. Use its actual physical layout.
-            common = get_forward_context().attn_metadata[COMMON_METADATA_STR]
+            common: Any = get_forward_context().attn_metadata[COMMON_METADATA_STR]
             offsets = common.query_start_loc_cpu.tolist()
             self.sizes = tuple(end - start for start, end in zip(offsets, offsets[1:]))
         x = named["input"]
@@ -159,7 +163,7 @@ class _RequestNormMode(TorchDispatchMode):
 
 @dataclass
 class MLUBeamSession:
-    """The eager attention contract; no CUDA/NPU context or graph resources."""
+    """Attention state for one active batch of MLU beams."""
 
     beam_width: int
     max_decode_steps: int
@@ -168,6 +172,7 @@ class MLUBeamSession:
     decode_step: int = 0
     slot: int = 0
     is_active: bool = True
+    graph_inputs: MLUBeamDecodeGraph | None = None
 
     @property
     def context(self) -> MLUBeamSession:
@@ -298,8 +303,13 @@ def _validate_capabilities(worker: Any, metadata: Any) -> None:
 
     config = worker.vllm_config
     model, parallel = worker.model_config, worker.parallel_config
-    if worker.device.type != "mlu" or not model.enforce_eager:
-        raise NotImplementedError("MLU Beam execution currently requires eager MLU mode")
+    if worker.device.type != "mlu":
+        raise NotImplementedError("MLU Beam execution requires an MLU device")
+    if not model.enforce_eager and (
+        not GRConfig.from_vllm_config(config).beam_graph_enabled
+        or model.hf_text_config.model_type != "qwen3"
+    ):
+        raise NotImplementedError("MLU graph execution requires Qwen3 and beam_graph_enabled")
     if not worker.use_async_scheduling or any(
         getattr(parallel, name, 1) != 1
         for name in (
@@ -367,6 +377,8 @@ class MLUEagerBeamStageRunner:
         self.attention_session: MLUBeamSession | None = None
         self.execution_error: Exception | None = None
         self.closed = False
+        self.captured_graph = False
+        self.graph_key: tuple[tuple[int, ...], int, int, int, tuple[int, ...]] | None = None
 
     def execute(self, scheduled: Any, original: Any, *args: Any, **kwargs: Any) -> None:
         if self.execution_error is not None:
@@ -389,10 +401,9 @@ class MLUEagerBeamStageRunner:
         self.pending = metadata
         try:
             if metadata.kind is GRStageKind.PREFILL:
-                with (
-                    _PrefillMatmulMode(),
-                    _RequestNormMode() if len(metadata.request_ids) > 1 else nullcontext(),
-                ):
+                with _PrefillMatmulMode(), ExitStack() as modes:
+                    if len(metadata.request_ids) > 1:
+                        modes.enter_context(_RequestNormMode())
                     result = original(self.worker, local, *args, **kwargs)
                 native = self.worker.execute_model_state
                 if result is not None or native is None or native.hidden_states is None:
@@ -450,12 +461,34 @@ class MLUEagerBeamStageRunner:
             or len(metadata.kv_blocks) != batch_size
         ):
             raise RuntimeError("MLU Decode requires previous winners and published KV blocks")
+        prompts = view.num_prompt_tokens_by_request
+        steps = metadata.beam_params.max_tokens - 1
+        max_blocks = max(len(blocks) for blocks in metadata.kv_blocks)
+        use_graph = not worker.model_config.enforce_eager
+        if self.attention_session is None and use_graph:
+            # Only one active GR session owns the runner. Retain one geometry
+            # between calls and evict it before allocating a different shape.
+            self.graph_key = (
+                tuple(prompts),
+                width,
+                steps,
+                max_blocks,
+                tuple(cache.data_ptr() for cache in worker.kv_caches),
+            )
+            cached = getattr(worker, "_gr_mlu_decode_graph", None)
+            worker._gr_mlu_decode_graph = None
+            if cached is not None and cached[0] == self.graph_key:
+                _, graph, cached_pools = cached
+                graph.replays = 0
+                self.attention_session = MLUBeamSession(
+                    width, steps, cached_pools, batch_size=batch_size, graph_inputs=graph
+                )
+            del cached
         if self.attention_session is None:
             indices = [extract_layer_index(name) for name in group.layer_names]
             if len(set(indices)) != len(indices):
                 raise NotImplementedError("MLU Beam requires one attention layer per model layer")
             pools: list[Any] = [None] * (max(indices) + 1)
-            steps = metadata.beam_params.max_tokens - 1
             for index in indices:
                 pools[index] = BeamAttentionPool(
                     1,
@@ -471,7 +504,6 @@ class MLUEagerBeamStageRunner:
             self.attention_session = MLUBeamSession(width, steps, pools, batch_size=batch_size)
         session = self.attention_session
         session.decode_step = metadata.decode_step
-        prompts = view.num_prompt_tokens_by_request
         positions_by_request = tuple(prompt + metadata.decode_step for prompt in prompts)
         seq_lens = tuple(position + 1 for position in positions_by_request)
         device = worker.device
@@ -480,12 +512,24 @@ class MLUEagerBeamStageRunner:
         positions = worker.input_buffers.positions.new_tensor(
             positions_by_request
         ).repeat_interleave(width)
-        max_blocks = max(len(blocks) for blocks in metadata.kv_blocks)
         blocks = torch.tensor(
             [list(blocks) + [0] * (max_blocks - len(blocks)) for blocks in metadata.kv_blocks],
             dtype=torch.int32,
             device=device,
         )
+        graph = None
+        if use_graph:
+            if session.graph_inputs is None:
+                session.graph_inputs = MLUBeamDecodeGraph(
+                    ids, positions, blocks, tuple(prompts), width, session.max_decode_steps
+                )
+            graph = session.graph_inputs
+            if graph.prompts != tuple(prompts) or graph.blocks.shape != blocks.shape:
+                raise RuntimeError("MLU Beam prefix geometry changed during a session")
+            graph.update(ids, positions, blocks, metadata.decode_step)
+            if graph.graph is not None:
+                return graph.replay()
+            ids, positions, blocks = graph.ids, graph.positions, graph.blocks
         query = torch.arange(batch_size + 1, dtype=torch.int32, device=device) * width
         lengths = torch.tensor(seq_lens, dtype=torch.int32, device=device)
         slots = torch.full((rows,), -1, dtype=torch.int64, device=device)
@@ -518,29 +562,44 @@ class MLUEagerBeamStageRunner:
             prefix_blocks=blocks,
             slots=slots,
         )
-        with (
-            # Native CNNL reductions can depend on the matrix height (notably
-            # the MLP down projection). Small BF16 changes alter Beam ranks.
-            # Keep W-row products per prompt; attention still sees B * W rows.
-            _DecodeMatmulMode(batch_size, width) if batch_size > 1 else nullcontext(),
-            _RequestNormMode((width,) * batch_size) if batch_size > 1 else nullcontext(),
-            set_forward_context(
-                by_layer,
-                worker.vllm_config,
-                num_tokens=rows,
-                batch_descriptor=BatchDescriptor(num_tokens=rows),
-                slot_mapping=dict.fromkeys(group.layer_names, slots),
-                skip_compiled=True,
-            ),
-            set_sp_forward_context(
-                by_layer,
-                worker.vllm_config,
-                rows,
-                positions=positions,
-                model=worker.model,
-            ),
-        ):
-            hidden = worker.model(input_ids=ids, positions=positions)
+        # Match each prompt's W-row reductions while attention sees B * W rows.
+        with ExitStack() as modes:
+            if batch_size > 1:
+                modes.enter_context(_DecodeMatmulMode(batch_size, width))
+                modes.enter_context(_RequestNormMode((width,) * batch_size))
+            with (
+                set_forward_context(
+                    by_layer,
+                    worker.vllm_config,
+                    num_tokens=rows,
+                    batch_descriptor=BatchDescriptor(num_tokens=rows),
+                    slot_mapping=dict.fromkeys(group.layer_names, slots),
+                    skip_compiled=True,
+                ),
+                set_sp_forward_context(
+                    by_layer,
+                    worker.vllm_config,
+                    rows,
+                    positions=positions,
+                    model=worker.model,
+                ),
+            ):
+                hidden = worker.model(input_ids=ids, positions=positions)
+                if graph is not None:
+                    # Warm lazy vendor kernels before capturing the fixed forward.
+                    # KV writes overwrite this step's slots and are idempotent.
+                    self._compute_logits(hidden, rows_per_request=width)
+                    # External metadata (notably the gathered row indices) must
+                    # outlive all replays, including replays in later sessions.
+                    graph.metadata = by_layer
+                    from torch_mlu import mlu
+
+                    graph.graph = mlu.MLUGraph()
+                    self.captured_graph = True
+                    with mlu.graph(graph.graph):
+                        hidden = worker.model(input_ids=ids, positions=positions)
+                        graph.logits = self._compute_logits(hidden, rows_per_request=width)
+                    return graph.replay()
         return self._compute_logits(hidden, rows_per_request=width)
 
     def sample(self, grammar_output: Any = None) -> Any:
@@ -629,6 +688,10 @@ class MLUEagerBeamStageRunner:
     def _terminal_result(self) -> BeamBatchResult:
         request = self.request
         options = request.output_options
+        if self.state.tokens is None or self.state.scores is None or self.state.parents is None:
+            raise RuntimeError(
+                "Terminal MLU Beam result requires tokens, scores and parent history"
+            )
         tokens = self.state.tokens.cpu().tolist()
         scores = self.state.scores.cpu().tolist()
         parents = self.state.parents.cpu().tolist()
@@ -666,10 +729,28 @@ class MLUEagerBeamStageRunner:
         return result
 
     def close(self) -> None:
-        # The eager adapter uses the current stream. Finish device reads/writes
+        # Finish device reads/writes on the current stream
         # before acknowledging release of the owner or dropping its KV buffers.
-        torch.mlu.current_stream(self.worker.device).synchronize()
+        getattr(torch, "mlu").current_stream(self.worker.device).synchronize()
         if self.attention_session is not None:
+            if self.attention_session.graph_inputs is not None:
+                graph = self.attention_session.graph_inputs
+                logger.info(
+                    "MLU Beam decode graph: captures=%d replays=%d",
+                    int(self.captured_graph),
+                    graph.replays,
+                )
+                if (
+                    self.pending is not None
+                    and self.pending.is_last_stage
+                    and self.execution_error is None
+                ):
+                    self.worker._gr_mlu_decode_graph = (
+                        self.graph_key,
+                        graph,
+                        list(self.attention_session.pools),
+                    )
+                self.attention_session.graph_inputs = None
             self.attention_session.is_active = False
             self.attention_session.pools.clear()
         self.attention_session = None
@@ -726,6 +807,7 @@ def close_stage_runner(worker: Any) -> None:
     owner = getattr(worker, "_gr_mlu_stage_runner", None)
     if owner is not None and not owner.closed:
         owner.close()
+    worker._gr_mlu_decode_graph = None
     worker._gr_mlu_stage_runner = None
     worker._gr_mlu_retirement = None
     worker._gr_mlu_execution_error = None

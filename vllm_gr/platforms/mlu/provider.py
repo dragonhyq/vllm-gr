@@ -93,12 +93,8 @@ class MLUBackendProvider(BuiltinPlanSupport):
         if gr["npu_decode_execution"] == "xllm":
             raise ValueError("MLU does not support npu_decode_execution='xllm'")
 
-        # Beam admission is provisional: preserve its configuration in request
-        # while selecting the implemented runner lifecycle. CUSTOM attention is
-        # still required when requested; only eager attention is implemented.
-        # The eager stage adapter validates its narrower execution scope before
-        # running. Graphs and constraints remain unsupported. See the tracking
-        # record for real-request validation and unresolved runtime boundaries.
+        # The stage runner validates the model, attention and graph capabilities
+        # against the admitted batch before executing its first stage.
         return BackendPlan(
             self.backend_id,
             self.api_version,

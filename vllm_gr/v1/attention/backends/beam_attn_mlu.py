@@ -1,14 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Eager MLU Beam attention using existing TMO and Torch operations.
+"""MLU Beam attention using existing TMO and Torch operations.
 
 This adapter supports unquantized decoder attention and batched prompts in one
-Beam session. Sequence metadata is read on the host; graph capture is unsupported.
+Beam session. Decode graphs use stable device buffers for the growing suffix.
 """
 
 from typing import Any
 
 import torch
+from torch_mlu import mlu
 from vllm_mlu import _mlu_ops as ops
 
 from vllm_gr.v1.attention.backends.beam_attn_metadata import (
@@ -19,7 +20,7 @@ from vllm_gr.v1.beam.attention_pool import write_eager_step
 
 
 def is_available() -> bool:
-    return ops.tmo is not None and torch.mlu.is_available()
+    return ops.tmo is not None and mlu.is_available()
 
 
 def get_flash_attn_version(*, requires_alibi: bool = False, head_size: int | None = None) -> int:
@@ -34,11 +35,11 @@ def supports_sinks() -> bool:
     return False
 
 
-def _require_eager(tensor: torch.Tensor) -> None:
+def _validate_tensor(tensor: torch.Tensor, *, allow_capture: bool = False) -> None:
     if tensor.device.type != "mlu" or tensor.dtype not in (torch.float16, torch.bfloat16):
         raise ValueError("MLU GR attention requires FP16 or BF16 MLU tensors")
-    if torch.mlu.is_current_stream_capturing():
-        raise NotImplementedError("MLU GR attention currently supports eager execution only")
+    if not allow_capture and mlu.is_current_stream_capturing():
+        raise NotImplementedError("MLU GR capture requires a configured Beam decode session")
 
 
 def _validate_features(window: Any, softcap: float, sinks: Any, alibi: Any) -> None:
@@ -72,7 +73,7 @@ def reshape_and_cache(
     v_scale: Any,
 ) -> None:
     del k_scale, v_scale
-    _require_eager(key)
+    _validate_tensor(key)
     if kv_cache_dtype not in ("auto", "float16", "bfloat16"):
         raise NotImplementedError("MLU GR attention does not yet support quantized KV cache")
     ops.reshape_paged_cache(key, value, key_cache, value_cache, slot_mapping.flatten())
@@ -87,7 +88,12 @@ def cache_unshared_kv(
     decode_step: int,
     beam_session: Any = None,
 ) -> None:
-    _require_eager(curr_key)
+    graph = getattr(beam_session, "graph_inputs", None)
+    _validate_tensor(curr_key, allow_capture=graph is not None)
+    if graph is not None:
+        for pool, value in ((unshared_key, curr_key), (unshared_value, curr_value)):
+            pool[slot].index_copy_(2, graph.step, value.unsqueeze(2))
+        return
     write_eager_step(
         unshared_key, unshared_value, curr_key, curr_value, slot, decode_step, beam_session
     )
@@ -198,7 +204,7 @@ def prefill_attention(
     alibi_slopes: Any = None,
 ) -> None:
     del vllm_flash_attn_version
-    _require_eager(query)
+    _validate_tensor(query)
     _validate_features(sliding_window_size, logits_soft_cap, s_aux, alibi_slopes)
     table = getattr(attn_metadata, "block_table_tensor", None)
     if table is None:
@@ -232,7 +238,8 @@ def cascade_attention(
     beam_pool: Any = None,
 ) -> None:
     del vllm_flash_attn_version
-    _require_eager(query)
+    graph = getattr(getattr(attn_metadata, "beam_session", None), "graph_inputs", None)
+    _validate_tensor(query, allow_capture=graph is not None)
     _validate_features(sliding_window_size, logits_soft_cap, s_aux, alibi_slopes)
     metadata = attn_metadata
     if metadata.is_beam_decode and metadata.prefix_indices is None:
@@ -265,34 +272,84 @@ def cascade_attention(
     if rows > pool.unshared_key.shape[1]:
         raise ValueError("MLU Beam width exceeds the suffix pool capacity")
     beam_query = query[metadata.prefix_indices]
-    prefix_out, prefix_lse = _paged_attention(
-        beam_query,
-        key_cache,
-        value_cache,
-        metadata.prefix_cu_seqlens_q_device,
-        metadata.prefix_seqlens_kv_device,
-        metadata.prefix_block_table,
-        scale,
-        False,
-    )
-    # Existing tensor operations pack each beam's valid suffix for TMO varlen.
-    suffix_key = pool.unshared_key[slot, :rows, :, : step + 1].permute(0, 2, 1, 3)
-    suffix_value = pool.unshared_value[slot, :rows, :, : step + 1].permute(0, 2, 1, 3)
-    suffix_key = suffix_key.reshape(-1, pool.num_kv_heads, pool.head_dim).contiguous()
-    suffix_value = suffix_value.reshape_as(suffix_key).contiguous()
-    cu_query = torch.arange(rows + 1, device=query.device, dtype=torch.int32)
-    cu_kv = cu_query * (step + 1)
-    suffix_out, suffix_lse = _flash(
-        beam_query,
-        suffix_key,
-        suffix_value,
-        cu_query,
-        cu_kv,
-        1,
-        step + 1,
-        scale,
-        True,
-    )
+    if graph is not None:
+        prefix_out = torch.zeros_like(beam_query)
+        prefix_lse = torch.full(
+            (beam_query.shape[1], rows), -torch.inf, device=query.device, dtype=torch.float32
+        )
+        for i, length in enumerate(graph.prompts):
+            if length:
+                region = slice(i * graph.width, (i + 1) * graph.width)
+                out, state = _flash(
+                    beam_query[region],
+                    key_cache,
+                    value_cache,
+                    graph.q_range,
+                    graph.prefix_lengths[i],
+                    graph.width,
+                    length,
+                    scale,
+                    False,
+                    metadata.prefix_block_table[i : i + 1],
+                )
+                prefix_out[region].copy_(out)
+                prefix_lse[:, region].copy_(state)
+        suffix_key = pool.unshared_key[slot, graph.beams, :, graph.steps]
+        suffix_value = pool.unshared_value[slot, graph.beams, :, graph.steps]
+        suffix_out, suffix_lse = _flash(
+            beam_query,
+            suffix_key,
+            suffix_value,
+            graph.q_offsets,
+            graph.kv_offsets,
+            1,
+            graph.capacity,
+            scale,
+            True,
+        )
+    else:
+        prefix_out, prefix_lse = _paged_attention(
+            beam_query,
+            key_cache,
+            value_cache,
+            metadata.prefix_cu_seqlens_q_device,
+            metadata.prefix_seqlens_kv_device,
+            metadata.prefix_block_table,
+            scale,
+            False,
+        )
+        # Existing tensor operations pack each beam's valid suffix for TMO varlen.
+        suffix_key = pool.unshared_key[slot, :rows, :, : step + 1].permute(0, 2, 1, 3)
+        suffix_value = pool.unshared_value[slot, :rows, :, : step + 1].permute(0, 2, 1, 3)
+        suffix_key = suffix_key.reshape(-1, pool.num_kv_heads, pool.head_dim).contiguous()
+        suffix_value = suffix_value.reshape_as(suffix_key).contiguous()
+        cu_query = torch.arange(rows + 1, device=query.device, dtype=torch.int32)
+        cu_kv = cu_query * (step + 1)
+        suffix_out, suffix_lse = _flash(
+            beam_query,
+            suffix_key,
+            suffix_value,
+            cu_query,
+            cu_kv,
+            1,
+            step + 1,
+            scale,
+            True,
+        )
     merged = torch.empty_like(beam_query)
-    ops.merge_attn_states(merged, prefix_out, prefix_lse, suffix_out, suffix_lse)
+    if graph is None:
+        ops.merge_attn_states(merged, prefix_out, prefix_lse, suffix_out, suffix_lse)
+    else:
+        # The native merge creates CPU scalar tensors during capture. Use
+        # scalar fills with the same FP32 normalization and reduction order.
+        p = prefix_lse.masked_fill(prefix_lse == torch.inf, -torch.inf)
+        s = suffix_lse.masked_fill(suffix_lse == torch.inf, -torch.inf)
+        maximum = torch.maximum(p, s)
+        p = (p - maximum).exp()
+        s = (s - maximum).exp()
+        total = p + s
+        combined = prefix_out * (p / total).T.unsqueeze(-1) + suffix_out * (s / total).T.unsqueeze(
+            -1
+        )
+        merged.copy_(combined.masked_fill((maximum == -torch.inf).T.unsqueeze(-1), 0))
     output[metadata.prefix_indices] = merged

@@ -19,6 +19,7 @@ import torch_mlu  # noqa: F401
 
 from vllm_gr.v1.attention.backends import beam_attn_mlu as adapter
 from vllm_gr.v1.beam.attention_pool import BeamAttentionPool
+from vllm_gr.v1.worker.mlu.beam_decode_graph import MLUBeamDecodeGraph
 from vllm_gr.v1.worker.mlu.beam_stage_runner import MLUBeamSession
 
 
@@ -109,13 +110,49 @@ def check_batch(batch_size, dtype, device, *, width=4):
             for row in range(rows)
         ]
     )
+    reference_error = error(actual, expected)
+    # Replay against different inputs and suffix lengths at fixed addresses.
+    # Random prefix pages and unequal lengths expose incorrect prompt routing.
+    ids = torch.arange(rows, device=device)
+    graph = MLUBeamDecodeGraph(ids, ids, metadata.prefix_block_table, tuple(lengths), width, steps)
+    capture_query = query.to(device)
+    graph_out = torch.empty_like(capture_query)
+    current_k, current_v = (torch.empty_like(sk[:, 0], device=device) for _ in range(2))
+    graph.update(ids, ids, metadata.prefix_block_table, 0)
+    session.graph_inputs = graph
+    session.decode_step = 0
+    current_k.copy_(sk[:, 0])
+    current_v.copy_(sv[:, 0])
+    graph.graph = torch.mlu.MLUGraph()
+    with torch.mlu.graph(graph.graph):
+        adapter.cache_unshared_kv(
+            pool.unshared_key, pool.unshared_value, current_k, current_v, 0, 0, session
+        )
+        adapter.cascade_attention(
+            graph_out, capture_query, kc, vc, metadata, (-1, -1), d**-0.5, 0, 0, beam_pool=pool
+        )
+    for step in range(steps):
+        graph.update(ids, ids, metadata.prefix_block_table, step)
+        capture_query.copy_(torch.randn_like(query))
+        current_k.copy_(torch.randn_like(sk[:, step]))
+        current_v.copy_(torch.randn_like(sv[:, step]))
+        graph.graph.replay()
+        torch.testing.assert_close(pool.unshared_key[0, :, :, step], current_k, rtol=0, atol=0)
+        torch.testing.assert_close(pool.unshared_value[0, :, :, step], current_v, rtol=0, atol=0)
+        session.graph_inputs = None
+        session.decode_step = step
+        adapter.cascade_attention(
+            actual, capture_query, kc, vc, metadata, (-1, -1), d**-0.5, 0, 0, beam_pool=pool
+        )
+        torch.testing.assert_close(graph_out, actual, rtol=0, atol=0)
     return {
         "batch_size": batch_size,
         "beam_width": width,
         "dtype": str(dtype),
         "prefix_lengths": lengths,
         "cache_write_exact": True,
-        **error(actual, expected),
+        "graph_replays_exact": steps,
+        **reference_error,
     }
 
 
