@@ -4,6 +4,10 @@ For the later 2026-11-27 recommendation-quality and mathematical checks, see
 [MLU OneRec quality validation](mlu_onerec_quality.md). The entries below retain
 their original revision and scope.
 
+The [platform inheritance update](#platform-inheritance-update) describes the
+current integration after merging the target branch's platform refactor.
+Earlier provider, plan and runner-installer descriptions are historical.
+
 This document tracks unchanged GR integration code that startup has reached on
 the MLU vLLM 0.33 runtime, but whose runtime behavior still needs validation.
 It also records known deferred incompatibilities and the current startup
@@ -1272,3 +1276,36 @@ Intermediate failures and operand captures remain under
 This establishes functional parity for the recorded MLU cases. Dataset Recall,
 throughput, graph replay, CUDA/Ascend hardware and full-suite validation were
 not run for this change; exact cross-backend ranking remains open as above.
+
+## Platform inheritance update
+
+The target branch now uses independent GR platform discovery and concrete
+Worker/ModelRunner subclasses. MLU follows that interface:
+
+```text
+MLU built-in probe -> MLUGRPlatform
+  -> prepare_gr_engine(): MLU selector compatibility and config filter
+  -> check_and_update_gr_config(): vendor EngineCore entry and scheduler
+  -> publish vllm_gr_limits
+  -> spawned MLU entry: vendor plugins, shared EngineCore plan, MLU scheduler
+  -> MLUGRWorker.init_device(): native device and workspace initialization
+  -> native _make_model_runner() seam -> MLUGRModelRunner
+  -> load_gr_model(): bind MLU attention, then shared worker readiness
+```
+
+The old MLU provider, config service and native runner class installer are
+removed. GR-PATCH-023 is retired; explicit subclasses own model lifecycle and
+Beam dispatch. GR-PATCH-028 keeps vLLM 0.33's native attention cache keyword in
+an MLU-only adapter. Native CUDA/Ascend integrations and the shared selector,
+platform interface, worker resource helpers and patch plans match the target
+branch. See [the isolation requirement](mlu_isolation.md).
+
+Functional validation on 2026-12-01 used OneRec-1.7B, MLU590-M9DK, BF16, width
+128, V2, eager execution and the same vLLM 0.33.0+mlu0.18.0.pt214 runtime as the
+multi-prompt check above. All 20 online requests and 7,936 ranked sequences
+matched the pre-update multi-prompt revision exactly. Offline `GRLLM` batches
+of 8, 1, 4 and 8 also matched all 2,688 ranked token sequences and shut down
+cleanly. The memory fraction was reduced to 0.10 after another workload's
+allocation caused the first 0.15 startup attempt to fail its free-memory check.
+These checks establish functional parity for this configuration, not throughput
+or CUDA/Ascend device validation.

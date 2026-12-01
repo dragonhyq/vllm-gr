@@ -23,7 +23,11 @@ class MLUGRPlatform(GRPlatform, MLUPlatform):
 
     def check_environment(self) -> dict[str, str]:
         from .. import mlu_platform_plugin
-        from ..compat import SUPPORTED_VLLM_MLU_VERSION, installed_version, require_runtime_version
+        from ..compat import (
+            SUPPORTED_VLLM_MLU_VERSION,
+            installed_version,
+            require_runtime_version,
+        )
 
         if mlu_platform_plugin() is None:
             raise RuntimeError("MLU integration requires the native MLU platform")
