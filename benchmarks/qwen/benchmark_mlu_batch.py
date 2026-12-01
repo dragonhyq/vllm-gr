@@ -30,11 +30,13 @@ def main():
     parser.add_argument("--cases", nargs="+", default=["300:50", "400:100", "500:150"])
     parser.add_argument("--memory-utilization", type=float, default=0.9)
     parser.add_argument(
-        "--decode-graph", action="store_true", help="Capture the MLU GR decode forward"
+        "--decode-graph",
+        action="store_true",
+        help="Replay MLU decode using the GR Beam or native greedy runner",
     )
     args = parser.parse_args()
-    if args.decode_graph and args.mode != "gr-beam":
-        parser.error("--decode-graph requires --mode gr-beam")
+    if args.decode_graph and args.mode == "native-beam":
+        parser.error("--decode-graph supports gr-beam and greedy")
     cases = [tuple(map(int, case.split(":"))) for case in args.cases]
     if (
         args.iterations < 1
@@ -43,7 +45,7 @@ def main():
     ):
         parser.error("require positive lengths/iterations and nonnegative warmup")
 
-    if args.decode_graph:
+    if args.decode_graph and args.mode == "gr-beam":
         # Let vllm-mlu honor compilation_config instead of forcing its native
         # decode graph. The GR runner owns the graph measured by this mode.
         os.environ["VLLM_V1_COMPILE"] = "1"
@@ -64,7 +66,7 @@ def main():
         max_num_batched_tokens=max(16384, args.batch_size * max(c[0] for c in cases)),
         gpu_memory_utilization=args.memory_utilization,
         trust_remote_code=True,
-        enforce_eager=True,
+        enforce_eager=not args.decode_graph,
         enable_prefix_caching=True,
         disable_log_stats=True,
         seed=0,
@@ -72,7 +74,6 @@ def main():
     if args.mode == "gr-beam":
         engine_kwargs.update(
             attention_backend="CUSTOM",
-            enforce_eager=not args.decode_graph,
             gr=dict(
                 beam_width=[args.beam_width],
                 candidate_width=[args.beam_width],
@@ -84,7 +85,14 @@ def main():
             ),
         )
     if args.decode_graph:
-        engine_kwargs["compilation_config"] = {"mode": 0, "cudagraph_mode": "NONE"}
+        if args.mode == "gr-beam":
+            engine_kwargs["compilation_config"] = {"mode": 0, "cudagraph_mode": "NONE"}
+        else:
+            engine_kwargs["compilation_config"] = {
+                "mode": 0,
+                "cudagraph_mode": "FULL_DECODE_ONLY",
+                "cudagraph_capture_sizes": [args.batch_size],
+            }
     metadata = dict(
         arguments={**vars(args), "output": str(args.output)},
         engine_kwargs=engine_kwargs,

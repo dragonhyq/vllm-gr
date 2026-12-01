@@ -32,7 +32,9 @@ To capture and replay the Qwen3 GR decode forward and logits projection, add
 and graph settings. Prefill, Beam selection and KV parent
 reordering run eagerly. The first decode of each new geometry captures once.
 Repeated calls with the same prompt lengths, Beam width and output length
-reuse the latest graph. Use a separate output directory for each mode.
+reuse the latest graph. To benchmark native greedy decode graph replay, use
+`--mode greedy --decode-graph`. This captures a full native decode graph at
+the benchmark batch size. Use a separate output directory for each mode.
 
 The workload uses identical prompts containing token ID 1, with prefix
 caching enabled. These are warmed-cache measurements, not natural-language

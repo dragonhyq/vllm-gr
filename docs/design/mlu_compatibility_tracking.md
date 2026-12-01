@@ -1382,3 +1382,16 @@ cumulative log probabilities matched eager exactly. The attention math test
 also matched eager on 16 replays across eight BF16/FP16 configurations. All
 36 focused host tests passed. In 1435 device-process samples covering the
 graph benchmark and greedy control, only benchmark processes used the card.
+
+The native greedy control used the same baseline card, workload and timing
+convention. Its separate graph run captured a full decode graph for 32 rows.
+
+| Input/output tokens | Greedy eager batch (ms) | Greedy graph batch (ms) | Eager tokens/s | Graph tokens/s |
+| --- | ---: | ---: | ---: | ---: |
+| 300/50 | 1002.57 | 987.90 | 1595.90 | 1619.60 |
+| 400/100 | 2013.54 | 1975.92 | 1589.24 | 1619.50 |
+| 500/150 | 3028.48 | 2977.98 | 1584.95 | 1611.83 |
+
+All 107 device-process samples from this run showed only the benchmark or an
+idle card. Greedy outputs varied across repeats for some longer workloads in
+eager and graph execution. The exact ranked-token parity above applies to Beam.
