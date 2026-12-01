@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Compare online MLU Beam batches with individual requests and saved baseline outputs.
 
-Run a width-128 eager server with gr.beam_batch_sizes=[1,2,3,4,5,6,7,8]
-and sufficient Prefill capacity. Use --singles-only on the previous revision
+Run a width-128 eager server with gr.beam_batch_sizes containing the tested
+sizes and sufficient Prefill capacity. Use --batch-size 32 for the MLU
+extension. Use --singles-only on the previous revision
 to record the baseline, then --baseline on the changed server. This checks
 functional parity, not dataset Recall or performance.
 """
@@ -22,6 +23,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--singles-only", action="store_true")
+    parser.add_argument("--batch-size", type=int, choices=(8, 32), default=8)
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     prompts = [
@@ -31,7 +33,7 @@ def main():
             for i in range(length)
         )
         + ". Recommend the next video."
-        for item, length in enumerate((1, 2, 3, 5, 8, 12, 18, 25))
+        for item, length in enumerate((1, 2, 3, 5, 8, 12, 18, 25) * (args.batch_size // 8))
     ]
     baseline = None
     if args.baseline:
@@ -91,11 +93,13 @@ def main():
         return ranked
 
     # A fresh server sees the largest batch first, before prefix-cache hits.
-    cold = None if args.singles_only else infer(list(range(8)), "cold-batch-8")
-    singles = [infer([i], f"single-{i}", single=True)[0] for i in range(8)]
+    count = args.batch_size
+    cold = None if args.singles_only else infer(list(range(count)), f"cold-batch-{count}")
+    singles = [infer([i], f"single-{i}", single=True)[0] for i in range(count)]
     if cold is not None:
         assert cold == singles, "cold batch differs from individual requests"
-        for size in range(1, 9):
+        sizes = range(1, 9) if count == 8 else (1, 2, 4, 8, 9, 16, 31, 32)
+        for size in sizes:
             indices = list(reversed(range(size)))
             actual = infer(indices, f"cached-batch-{size}")
             assert actual == [singles[i] for i in indices]
@@ -108,6 +112,8 @@ def main():
                 assert future.result() == [singles[i] for i in indices]
         # Repeated prompts still represent distinct batch members.
         assert infer([2, 2, 2, 2], "duplicate-prompts") == [singles[2]] * 4
+        if count == 32:
+            assert infer([2] * count, "duplicate-prompts-32") == [singles[2]] * count
     assert len({call["id"] for call in calls}) == len(calls)
     summary = dict(prompts=prompts, singles=singles, calls=calls, passed=True)
     (args.output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")

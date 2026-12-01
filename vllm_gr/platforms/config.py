@@ -7,6 +7,8 @@ from __future__ import annotations
 from inspect import signature
 from typing import TYPE_CHECKING, Any
 
+from vllm_gr.config.models import SUPPORTED_BEAM_BATCH_SIZES
+
 from .errors import BackendNotActiveError, UnsupportedBackendError
 from .interface import ConfigProvider
 from .registry import get_active_backend
@@ -20,6 +22,7 @@ class BackendConfigService:
 
     default_worker_decision = False
     supports_constraint_vocab_slicing = False
+    supported_beam_batch_sizes = SUPPORTED_BEAM_BATCH_SIZES
 
     def apply_native_defaults(self, config: Any) -> None:
         pass
@@ -29,6 +32,15 @@ class BackendConfigService:
 
     def finalize_native_config(self, config: Any, gr: GRConfig) -> None:
         pass
+
+
+def validate_beam_batch_size(batch_size: int) -> None:
+    """Admit provider extensions without widening shared allocation bounds."""
+    if batch_size in SUPPORTED_BEAM_BATCH_SIZES:
+        return
+    sizes = engine_config_service().supported_beam_batch_sizes
+    if batch_size not in sizes:
+        raise ValueError(f"GR beam batch sizes must be in {sizes}, got {batch_size}")
 
 
 def validate_config_factory(provider: Any) -> None:

@@ -13,10 +13,10 @@ from operator import attrgetter
 from typing import Any
 
 from vllm_gr.config import MAX_BEAM_WIDTH
+from vllm_gr.platforms.config import validate_beam_batch_size
 from vllm_gr.v1.beam.batch_contracts import (
     BEAM_BATCH_PROTOCOL_VERSION,
     DEFAULT_CONSTRAINT_RESOURCE_ID,
-    SUPPORTED_BEAM_BATCH_SIZES,
     BeamBatchParams,
     BeamBatchRequest,
     BeamBatchResult,
@@ -40,11 +40,7 @@ def validate_dispatch_request(request: BeamBatchRequest, *, trie_count: int | No
     validate_beam_batch_request(request)
     if trie_count is not None and any(item.trie_id >= trie_count for item in request.items):
         raise ValueError("trie_id is outside the loaded constraint table")
-    if len(request.items) not in SUPPORTED_BEAM_BATCH_SIZES:
-        raise ValueError(
-            "beam_search supports batch sizes "
-            f"{SUPPORTED_BEAM_BATCH_SIZES}, got {len(request.items)}"
-        )
+    validate_beam_batch_size(len(request.items))
     if request.items[0].request.request_id != request.batch_id:
         raise ValueError("batch_id and the first native request_id must match")
     for item in request.items:
@@ -290,10 +286,7 @@ def validate_dispatch_session(scheduler_output: Any) -> GRDispatchSession:
     if not isinstance(m, GRStageMetadata) or key != m.session_id:
         raise ValueError("invalid GR metadata identity")
     view = BeamBatchExecutionView.from_stage_metadata(m)
-    if view.batch_size not in SUPPORTED_BEAM_BATCH_SIZES:
-        raise ValueError(
-            f"GR requires one immutable logical batch with B in {SUPPORTED_BEAM_BATCH_SIZES}"
-        )
+    validate_beam_batch_size(view.batch_size)
     if not m.num_prompt_tokens:
         raise ValueError("GR requires a nonempty prompt and complete, output-producing Prefill")
     params = m.beam_params
@@ -382,9 +375,7 @@ def validate_dispatch_step(
     request_ids, prompt_counts = m.request_ids, m.num_prompt_tokens_by_request
     scheduled = scheduler_output.num_scheduled_tokens
     if len(scheduled) != len(request_ids) or any(r not in scheduled for r in request_ids):
-        raise ValueError(
-            f"GR requires one immutable logical batch with B in {SUPPORTED_BEAM_BATCH_SIZES}"
-        )
+        raise ValueError("GR requires one immutable logical batch with all requests scheduled")
     if any(type(count) is not int or count <= 0 for count in scheduled.values()):
         raise ValueError("GR scheduled counts must be positive integers")
     total = sum(scheduled.values())

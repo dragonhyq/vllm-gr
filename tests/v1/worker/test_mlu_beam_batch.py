@@ -113,7 +113,7 @@ def test_prefill_restores_submitted_order_after_native_cache_reordering(monkeypa
     worker.postprocess_num_computed_tokens.assert_called_once_with(batch)
 
 
-@pytest.mark.parametrize("batch_size", [1, 2, 8])
+@pytest.mark.parametrize("batch_size", [1, 2, 8, 32])
 @pytest.mark.parametrize("steps", [1, 3])
 def test_batched_selection_matches_cpu_reference(batch_size, steps):
     width, top_k = 4, 6

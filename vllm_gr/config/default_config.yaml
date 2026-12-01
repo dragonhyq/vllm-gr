@@ -51,7 +51,7 @@ gr:
 
   # Common: scheduling and graph capture
   beam_batch_sizes: [1, 2, 4]              # Shared policy: HTTP atomic Beam batches and CUDA V1/V2 Prefill/Decode capture.
-                                           # Strictly increasing integers in 1..8; maximum atomic Beam batch is 8.
+                                           # Strictly increasing integers in 1..8 on CUDA/Ascend, 1..32 on eager MLU.
                                            # Defaults enable 1, 2, 4; add 8 explicitly to enable that HTTP batch size.
                                            # Requests are not combined into batches.
                                            # Removing B also routes B-prompt HTTP completions to the original handler.

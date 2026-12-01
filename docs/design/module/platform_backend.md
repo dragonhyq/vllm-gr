@@ -60,6 +60,11 @@ operations. `platforms/protocol.py` keeps the original imports available.
 | `create_constrained_topk_execution` | Construct the selection implementation for the target device. |
 | `create_config_service` | Optionally supply host defaults and admission through `BackendConfigService`. |
 
+`BackendConfigService.supported_beam_batch_sizes` can extend host admission
+beyond the shared one-through-eight range. Eager MLU extends it to 32. This
+property does not resize the shared CUDA/Ascend buffers or change graph capture
+policy; the extending provider must allocate for its admitted session size.
+
 ## Engine plans
 
 Providers that declare plan API version 3 and an adapter revision can build an
