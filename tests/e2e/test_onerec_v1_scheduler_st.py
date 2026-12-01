@@ -774,7 +774,19 @@ def _completion_inputs(work_dir: Path) -> tuple[Any, ...]:
         # Automatic memory profiling differs between cold offline compilation
         # and an online engine loading that cache. Pair the actual KV capacity.
         kv_cache_memory_bytes=8 * 1024**3,
-        compilation_config={"cudagraph_capture_sizes": [1, 2, 16, *range(128, 4097, 128)]},
+        # Pin the compiled kernel choice. `benchmark_combo_kernel` measures
+        # candidate combo kernels at compile time and keeps the fastest, so two
+        # engine startups can select different reduction orders and produce
+        # numerically different logits (issue #932). `combo_kernels` stays on:
+        # vLLM enables both options together, and torch defaults it to False, so
+        # passing `benchmark_combo_kernel` alone would disable the fusion.
+        compilation_config={
+            "cudagraph_capture_sizes": [1, 2, 16, *range(128, 4097, 128)],
+            "inductor_compile_config": {
+                "combo_kernels": True,
+                "benchmark_combo_kernel": False,
+            },
+        },
     )
     prompts = [
         tokenizer.encode(f"slot {i}", add_special_tokens=False) + newline * (i * 16) + source[-256:]
