@@ -19,6 +19,7 @@ import torch_mlu  # noqa: F401
 
 from vllm_gr.v1.attention.backends import beam_attn_mlu as adapter
 from vllm_gr.v1.beam.attention_pool import BeamAttentionPool
+from vllm_gr.v1.worker.mlu.beam_stage_runner import MLUBeamSession
 
 
 def reference(q, k, v, causal=False):
@@ -43,6 +44,79 @@ def error(actual, expected):
     assert torch.isfinite(actual).all()
     assert relative_rms < 0.01, relative_rms
     return {"relative_rms": relative_rms, "max_abs": float(difference.abs().max())}
+
+
+def check_batch(batch_size, dtype, device, *, width=4):
+    """Unequal prefixes and flat suffix rows must stay with their prompt."""
+    steps, h, kh, d, block = 2, 16, 8, 128, 16
+    lengths = [1, 17, 32, 33, 63, 64, 65, 127][:batch_size]
+    page_counts = [(length + block - 1) // block for length in lengths]
+    physical = torch.randperm(sum(page_counts) + 3)
+    cache = torch.full((len(physical), kh, block, 2 * d), -7, device=device, dtype=dtype)
+    kc, vc = adapter.kv_cache_views(cache, d)
+    table = torch.zeros((batch_size, max(page_counts)), dtype=torch.int32)
+    prefixes = []
+    offset = 0
+    for item, (length, pages) in enumerate(zip(lengths, page_counts)):
+        ids = physical[offset : offset + pages]
+        offset += pages
+        table[item, :pages] = ids
+        k, v = (torch.randn(length, kh, d, dtype=dtype) for _ in range(2))
+        slots = ids[torch.arange(length) // block] * block + torch.arange(length) % block
+        adapter.reshape_and_cache(
+            k.to(device), v.to(device), kc, vc, slots.to(device), "auto", None, None
+        )
+        prefixes.append((k, v))
+    rows = batch_size * width
+    query = torch.randn(rows, h, d, dtype=dtype)
+    sk, sv = (torch.randn(rows, steps, kh, d, dtype=dtype) for _ in range(2))
+    pool = BeamAttentionPool(1, rows, kh, steps, d, device, dtype)
+    for step in range(steps):
+        adapter.cache_unshared_kv(
+            pool.unshared_key,
+            pool.unshared_value,
+            sk[:, step].to(device),
+            sv[:, step].to(device),
+            0,
+            step,
+        )
+    torch.testing.assert_close(pool.unshared_key[0].cpu().permute(0, 2, 1, 3), sk, rtol=0, atol=0)
+    torch.testing.assert_close(pool.unshared_value[0].cpu().permute(0, 2, 1, 3), sv, rtol=0, atol=0)
+    session = MLUBeamSession(width, steps, [pool], batch_size=batch_size, decode_step=steps - 1)
+    metadata = SimpleNamespace(
+        is_beam_decode=True,
+        std_indices=None,
+        prefix_indices=torch.arange(rows, device=device),
+        beam_session=session,
+        num_prefix_indices=rows,
+        prefix_block_table=table.to(device),
+        suffix_max_q_len=1,
+        prefix_cu_seqlens_q_device=torch.arange(batch_size + 1, device=device, dtype=torch.int32)
+        * width,
+        prefix_seqlens_kv_device=torch.tensor(lengths, device=device, dtype=torch.int32),
+    )
+    actual = torch.empty_like(query, device=device)
+    adapter.cascade_attention(
+        actual, query.to(device), kc, vc, metadata, (-1, -1), d**-0.5, 0, 0, beam_pool=pool
+    )
+    expected = torch.cat(
+        [
+            reference(
+                query[row : row + 1],
+                torch.cat([prefixes[row // width][0], sk[row]]),
+                torch.cat([prefixes[row // width][1], sv[row]]),
+            )
+            for row in range(rows)
+        ]
+    )
+    return {
+        "batch_size": batch_size,
+        "beam_width": width,
+        "dtype": str(dtype),
+        "prefix_lengths": lengths,
+        "cache_write_exact": True,
+        **error(actual, expected),
+    }
 
 
 def main():
@@ -154,6 +228,13 @@ def main():
         result["cases"].append(case)
         print(json.dumps(case), flush=True)
     result["passed"] = True
+    result["batches"] = [
+        check_batch(batch_size, batch_dtype, device, width=width)
+        for batch_size in (2, 8)
+        for batch_dtype in (torch.bfloat16, torch.float16)
+        for width in (4, 128)
+    ]
+    print(json.dumps({"batches": result["batches"]}), flush=True)
     args.output.write_text(json.dumps(result, indent=2) + "\n")
 
 

@@ -1190,3 +1190,85 @@ Two failed before the fix and all three passed afterward. On the recorded
 OneRec-1.7B BF16/V2/eager run, 180 consecutive RecIF interactive requests passed
 with 32 native slots. All 32 ranked outputs for the first 32 requests matched
 their pre-fix outputs. The full benchmark remains a separate accuracy check.
+
+## Multiple prompts in one MLU Beam session
+
+The eager MLU runner now accepts the configured Beam batch sizes, from one
+through eight prompts. Each prompt has independent scores, token and parent
+histories, prefix lengths and KV blocks. Decode uses request-major physical
+rows, with each prompt owning `beam_width` consecutive rows in the suffix pool.
+Parent copies stay inside that range. Terminal output preserves submission
+order, and completion or retirement releases every member's native request slot.
+Native Prefill may reorder cached and uncached requests; the runner restores
+submission order before candidate selection.
+
+Native MLU reductions can change BF16 rounding with the number of input rows.
+An initial two-prompt run differed first at the MLP down projection; an
+eight-prompt run also differed at RMSNorm. Small changes broke ties in Beam
+scores and changed ranked recommendations. The MLU runner now scopes native
+Decode matrix products, vocabulary projections and normalization to each
+prompt's row range. Prefill normalization follows native query offsets,
+including prefix-cache hits. Prefill retains its existing batch-invariant
+matrix multiplication. Attention and Beam dispatch still process the batch.
+These choices preserve the tested individual-request arithmetic but add kernel
+launches; they do not establish a throughput improvement.
+
+Only `vllm_gr/v1/worker/mlu/beam_stage_runner.py` and
+`vllm_gr/v1/attention/backends/beam_attn_mlu.py` change runtime behavior for this
+feature. Shared dispatch, the attention facade, CUDA and Ascend files are
+unchanged. Existing eager, fixed-width, unconstrained, plain-decoder and
+TP/PP/DP/CP=1 limits remain.
+
+Validation on 2026-12-01 used OneRec-1.7B, MLU590-M9DK card 1, BF16,
+V2, eager mode, beam width 128 and a 1,024-token context. The runtime was
+vLLM `0.33.0+mlu0.18.0.pt214`, vllm-mlu 0.18.0, Torch 2.14.0+cpu and
+torch_mlu 1.35.1+torch2.14.0. The server used 15% device memory utilization;
+other workloads were left running. The baseline was commit `14dd3c6c75fe`.
+
+- The online checker passed 20 requests covering a cold eight-prompt batch,
+  eight individual requests, reversed cached batches of sizes 1 through 8,
+  concurrent two- and four-prompt sessions, and four duplicate prompts.
+  All 7,936 ranked sequences matched the saved individual-request baseline
+  exactly in text, token IDs and order. Response indices and usage counts
+  passed. Server logs confirmed one Beam session per submitted batch.
+- The selected host suite passed all 96 tests, covering independent selection,
+  parent histories, suffix ownership, request reordering, arithmetic slicing,
+  output ordering, lifecycle cleanup and the HTTP batch contract.
+  The patch-inventory contract also passed separately.
+- Device attention checks passed against CPU FP64, including unequal prefixes
+  with batch sizes 2 and 8, widths 4 and 128, and BF16/FP16. Batch relative RMS
+  error stayed below 0.25% for BF16 and 0.031% for FP16 (1% limit); cache writes
+  matched exactly. Sixteen native normalization checks also matched separate
+  per-prompt calls exactly, with variable lengths, residuals and output buffers.
+
+Reproduce the online comparison with the same model and runtime on both
+revisions. Start the server with `--attention-backend CUSTOM` when supplying
+an explicit `--gr-config`; this is required by the current CLI path.
+
+```bash
+python -m vllm_gr.entrypoints.cli.main serve "$MODEL" --gr \
+  --enforce-eager --attention-backend CUSTOM --dtype bfloat16 \
+  --gpu-memory-utilization 0.15 --max-model-len 1024 \
+  --max-num-batched-tokens 2048 --max-num-seqs 16 \
+  --gr-config '{"beam_batch_sizes": [1,2,3,4,5,6,7,8]}'
+# Baseline server, using the checker from this revision:
+python tests/system/check_mlu_beam_batch.py --base-url "$BASE_URL" \
+  --model "$MODEL" --output baseline --singles-only
+# Changed server, freshly started:
+python tests/system/check_mlu_beam_batch.py --base-url "$BASE_URL" \
+  --model "$MODEL" --output candidate --baseline baseline/summary.json
+python tests/system/check_mlu_attention_math.py --output attention.json
+python -m pytest -q --strict-test-levels \
+  tests/entrypoints/openai/test_completion_batch_patch.py \
+  tests/patch/test_mlu_engine_core_patch.py \
+  tests/v1/worker/test_mlu_beam_batch.py \
+  tests/v1/worker/test_mlu_beam_stage_lifecycle.py
+```
+
+Saved requests, responses, server logs and check results are under
+`/vllm_gr_all/artifacts/mlu-multiprompt-20261201` on the validation host.
+Intermediate failures and operand captures remain under
+`/tmp/mlu-multiprompt-2ye35a9l`. Validation servers were stopped afterward.
+This establishes functional parity for the recorded MLU cases. Dataset Recall,
+throughput, graph replay, CUDA/Ascend hardware and full-suite validation were
+not run for this change; exact cross-backend ranking remains open as above.

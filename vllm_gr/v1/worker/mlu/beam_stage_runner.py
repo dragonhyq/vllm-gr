@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Single-request eager MLU Beam execution using native forward and Torch ops."""
+"""Batched eager MLU Beam execution using native forward and Torch ops."""
 
 from __future__ import annotations
 
 import math
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
@@ -65,6 +66,97 @@ class _PrefillMatmulMode(TorchDispatchMode):
         return func(*args, **(kwargs or {}))
 
 
+class _DecodeMatmulMode(TorchDispatchMode):
+    """Preserve each prompt's native GEMM geometry within a Beam batch."""
+
+    def __init__(self, batch_size: int, width: int) -> None:
+        super().__init__()
+        self.rows = batch_size * width
+        self.width = width
+        self.matmul = torch.ops.torch_mlu_ops.matmul_aot_inductor.default
+        self.arg_names = tuple(arg.name for arg in self.matmul._schema.arguments)
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if func is self.matmul:
+            named = dict(zip(self.arg_names, args))
+            named.update(kwargs or {})
+            a, b = named["a"], named["b"]
+            if (
+                a.ndim == b.ndim == 2
+                and a.shape[0] == self.rows
+                and a.dtype in (torch.float16, torch.bfloat16)
+                and b.dtype == a.dtype
+                and not named["trans_a"]
+                and named.get("a_scale_tensor") is None
+                and named.get("b_scale_tensor") is None
+            ):
+                outputs = []
+                for start in range(0, self.rows, self.width):
+                    part = dict(named, a=a[start : start + self.width])
+                    for key in ("bias", "c"):
+                        value = named.get(key)
+                        if value is not None and value.ndim == 2 and value.shape[0] == self.rows:
+                            part[key] = value[start : start + self.width]
+                    outputs.append(func(**part))
+                return torch.cat(outputs)
+        return func(*args, **(kwargs or {}))
+
+
+class _RequestNormMode(TorchDispatchMode):
+    """Keep native normalization reductions independent of other prompts."""
+
+    def __init__(self, sizes: tuple[int, ...] | None = None) -> None:
+        super().__init__()
+        self.sizes = sizes
+        self.norms = {
+            op: tuple(arg.name for arg in op._schema.arguments)
+            for op in (
+                torch.ops.torch_mlu_ops.fused_layernorm_alloc.default,
+                torch.ops.torch_mlu_ops.fused_layernorm.default,
+            )
+        }
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if func not in self.norms:
+            return func(*args, **(kwargs or {}))
+        named = dict(zip(self.norms[func], args))
+        named.update(kwargs or {})
+        if self.sizes is None:
+            from vllm.forward_context import get_forward_context
+            from vllm_mlu.v1.attention.backends.utils import COMMON_METADATA_STR
+
+            # Native Prefill can reorder requests and has variable query
+            # lengths on prefix-cache hits. Use its actual physical layout.
+            common = get_forward_context().attn_metadata[COMMON_METADATA_STR]
+            offsets = common.query_start_loc_cpu.tolist()
+            self.sizes = tuple(end - start for start, end in zip(offsets, offsets[1:]))
+        x = named["input"]
+        if (
+            x.shape[0] != sum(self.sizes)
+            or named.get("quant_scale") is not None
+            or named.get("dynamic_quant", False)
+            or named.get("mx_quant", False)
+        ):
+            return func(*args, **(kwargs or {}))
+        results = []
+        start = 0
+        for size in self.sizes:
+            if not size:
+                continue
+            part = dict(named)
+            for key in ("input", "residual", "out", "residual_out", "normed_out", "z_gated"):
+                value = named.get(key)
+                if value is not None:
+                    part[key] = value[start : start + size]
+            results.append(func(**part))
+            start += size
+        # The allocating variant returns a tensor list; the out variant
+        # writes the sliced destination buffers and returns None.
+        if results and results[0] is not None:
+            return [torch.cat(parts) for parts in zip(*results)]
+        return None
+
+
 @dataclass
 class MLUBeamSession:
     """The eager attention contract; no CUDA/NPU context or graph resources."""
@@ -72,6 +164,7 @@ class MLUBeamSession:
     beam_width: int
     max_decode_steps: int
     pools: list[Any]
+    batch_size: int = 1
     decode_step: int = 0
     slot: int = 0
     is_active: bool = True
@@ -79,6 +172,10 @@ class MLUBeamSession:
     @property
     def context(self) -> MLUBeamSession:
         return self
+
+    @property
+    def attention_width(self) -> int:
+        return self.batch_size * self.beam_width
 
 
 class MLUBeamState:
@@ -89,31 +186,54 @@ class MLUBeamState:
         self.scores: torch.Tensor | None = None
         self.parents: torch.Tensor | None = None
 
-    def advance(self, candidates: Any, width: int, *, final: bool) -> torch.Tensor:
+    def advance(
+        self, candidates: Any, width: int, *, batch_size: int = 1, final: bool
+    ) -> torch.Tensor:
+        # Keep each request's selection independent. Physical candidate rows
+        # are request-major: one row at Prefill, then W rows at Decode.
+        input_width = 1 if self.scores is None else self.scores.shape[1]
+        if candidates.logprobs.shape[0] != batch_size * input_width:
+            raise ValueError("MLU Beam candidates do not match the request batch")
         scores = candidates.logprobs.masked_fill(~candidates.valid_mask, -torch.inf)
+        scores = scores.reshape(batch_size, input_width, -1)
         if self.scores is not None:
-            scores = scores + self.scores[:, None]
+            scores = scores + self.scores[:, :, None]
         # Flattened order is (parent, candidate rank); stable sorting preserves
         # the CPU reference's tie rule. Group surviving nonterminal rows by
         # parent, as CUDA/NPU do, before preparing the next physical batch.
-        selected = torch.argsort(scores.flatten(), descending=True, stable=True)[:width]
-        parents = selected // scores.shape[1]
+        flat_scores = scores.flatten(1)
+        selected = torch.argsort(flat_scores, dim=1, descending=True, stable=True)[:, :width]
+        parents = selected // scores.shape[2]
         if not final:
-            order = torch.argsort(parents, stable=True)
-            selected, parents = selected[order], parents[order]
-        tokens = candidates.token_ids.flatten()[selected].to(torch.int64)
-        self.scores = scores.flatten()[selected]
+            order = torch.argsort(parents, dim=1, stable=True)
+            selected, parents = selected.gather(1, order), parents.gather(1, order)
+        tokens = candidates.token_ids.reshape(batch_size, -1).gather(1, selected).to(torch.int64)
+        self.scores = flat_scores.gather(1, selected)
         history = self.tokens
         parent_history = self.parents
         self.tokens = (
-            tokens[:, None]
+            tokens[:, :, None]
             if history is None
-            else torch.cat((history[parents], tokens[:, None]), dim=1)
+            else torch.cat(
+                (
+                    history.gather(1, parents[:, :, None].expand(-1, -1, history.shape[2])),
+                    tokens[:, :, None],
+                ),
+                dim=2,
+            )
         )
         self.parents = (
-            parents[:, None]
+            parents[:, :, None]
             if parent_history is None
-            else torch.cat((parent_history[parents], parents[:, None]), dim=1)
+            else torch.cat(
+                (
+                    parent_history.gather(
+                        1, parents[:, :, None].expand(-1, -1, parent_history.shape[2])
+                    ),
+                    parents[:, :, None],
+                ),
+                dim=2,
+            )
         )
         return parents
 
@@ -131,7 +251,7 @@ def _consume_native_state(worker: Any, output: Any) -> None:
 def _build_decode_common_metadata(
     *,
     width: int,
-    seq_len: int,
+    seq_lens: tuple[int, ...],
     positions: torch.Tensor,
     prefix_blocks: torch.Tensor,
     slots: torch.Tensor,
@@ -143,8 +263,9 @@ def _build_decode_common_metadata(
     )
 
     device = positions.device
-    query_cpu = torch.arange(width + 1, dtype=torch.int32, device="cpu")
-    lengths_cpu = torch.full((width,), seq_len, dtype=torch.int32, device="cpu")
+    rows = len(seq_lens) * width
+    query_cpu = torch.arange(rows + 1, dtype=torch.int32, device="cpu")
+    lengths_cpu = torch.tensor(seq_lens, dtype=torch.int32, device="cpu").repeat_interleave(width)
     query = query_cpu.to(device)
     # This is forward-context metadata, not a native paged-attention plan:
     # each row shares the native prefix, while GR's layer metadata owns the
@@ -154,16 +275,18 @@ def _build_decode_common_metadata(
         query_start_loc_cpu=query_cpu,
         seq_lens=lengths_cpu.to(device),
         seq_lens_cpu_upper_bound=lengths_cpu,
-        num_reqs=width,
-        num_actual_tokens=width,
+        num_reqs=rows,
+        num_actual_tokens=rows,
         max_query_len=1,
-        max_seq_len=seq_len,
-        block_table_tensor=prefix_blocks.repeat(width, 1),
+        max_seq_len=max(seq_lens),
+        block_table_tensor=prefix_blocks.repeat_interleave(width, dim=0),
         slot_mapping=slots,
         causal=True,
         positions=positions,
-        is_prefilling=torch.zeros(width, dtype=torch.bool, device=device),
-        seq_start_loc=query * seq_len,
+        is_prefilling=torch.zeros(rows, dtype=torch.bool, device=device),
+        seq_start_loc=torch.cat(
+            (lengths_cpu.new_zeros(1), lengths_cpu.cumsum(0, dtype=torch.int32))
+        ).to(device),
         num_prefill_query_tokens=0,
         num_prefill_kv_tokens=0,
         infer_mode=MLUInferMode.DECODE_ONLY,
@@ -211,8 +334,7 @@ def _validate_capabilities(worker: Any, metadata: Any) -> None:
     view = BeamBatchExecutionView.from_stage_metadata(metadata)
     gr = GRConfig.from_vllm_config(config)
     if (
-        view.batch_size != 1
-        or params.dynamic_beam_widths is not None
+        params.dynamic_beam_widths is not None
         or params.per_parent_beam_widths is not None
         or view.candidate_top_k < view.beam_width
         or not params.ignore_stop_tokens
@@ -220,7 +342,7 @@ def _validate_capabilities(worker: Any, metadata: Any) -> None:
         or gr.beam_sid_stage_vocab
     ):
         raise NotImplementedError(
-            "MLU eager Beam currently supports one prompt, fixed widths, "
+            "MLU eager Beam currently supports fixed widths, "
             "full-vocabulary unconstrained candidates and ignore_stop_tokens=True"
         )
     groups = worker.kv_cache_config.kv_cache_groups
@@ -267,17 +389,25 @@ class MLUEagerBeamStageRunner:
         self.pending = metadata
         try:
             if metadata.kind is GRStageKind.PREFILL:
-                with _PrefillMatmulMode():
+                with (
+                    _PrefillMatmulMode(),
+                    _RequestNormMode() if len(metadata.request_ids) > 1 else nullcontext(),
+                ):
                     result = original(self.worker, local, *args, **kwargs)
                 native = self.worker.execute_model_state
                 if result is not None or native is None or native.hidden_states is None:
                     raise RuntimeError("MLU Prefill did not publish native hidden states")
                 batch = native.input_batch
-                if tuple(batch.req_ids) != metadata.request_ids:
-                    raise RuntimeError("MLU Prefill request order differs from Beam metadata")
-                self.logits = self.worker.model.compute_logits(
-                    native.hidden_states[batch.logits_indices]
-                )
+                if len(batch.req_ids) != len(metadata.request_ids) or set(batch.req_ids) != set(
+                    metadata.request_ids
+                ):
+                    raise RuntimeError("MLU Prefill requests differ from Beam metadata")
+                # Native scheduling can reorder cached/uncached prompts. GR
+                # state and result order always follow the submitted batch.
+                native_rows = {req_id: index for index, req_id in enumerate(batch.req_ids)}
+                order = [native_rows[req_id] for req_id in metadata.request_ids]
+                hidden = native.hidden_states[batch.logits_indices][order]
+                self.logits = self._compute_logits(hidden, rows_per_request=1)
                 self.worker.postprocess_num_computed_tokens(batch)
                 self.worker.execute_model_state = None
             else:
@@ -287,6 +417,16 @@ class MLUEagerBeamStageRunner:
             self.execution_error = error
             self.worker.execute_model_state = None
             raise
+
+    def _compute_logits(self, hidden: torch.Tensor, *, rows_per_request: int) -> torch.Tensor:
+        # Native vocabulary projection can choose a different reduction for
+        # different matrix heights. Keep each prompt's projection geometry
+        # equal to its individual-request execution (1 row or W Beam rows).
+        if hidden.shape[0] == rows_per_request:
+            return self.worker.model.compute_logits(hidden)
+        return torch.cat(
+            [self.worker.model.compute_logits(part) for part in hidden.split(rows_per_request)]
+        )
 
     def _decode(self, metadata: Any) -> torch.Tensor:
         from vllm.forward_context import BatchDescriptor, set_forward_context
@@ -302,7 +442,13 @@ class MLUEagerBeamStageRunner:
         group = worker.kv_cache_config.kv_cache_groups[0]
         spec = group.kv_cache_spec
         width = metadata.beam_params.beam_width
-        if self.state.tokens is None or metadata.kv_blocks is None or len(metadata.kv_blocks) != 1:
+        view = BeamBatchExecutionView.from_stage_metadata(metadata)
+        batch_size, rows = view.batch_size, view.num_execution_rows
+        if (
+            self.state.tokens is None
+            or metadata.kv_blocks is None
+            or len(metadata.kv_blocks) != batch_size
+        ):
             raise RuntimeError("MLU Decode requires previous winners and published KV blocks")
         if self.attention_session is None:
             indices = [extract_layer_index(name) for name in group.layer_names]
@@ -313,43 +459,53 @@ class MLUEagerBeamStageRunner:
             for index in indices:
                 pools[index] = BeamAttentionPool(
                     1,
-                    width,
+                    rows,
                     spec.num_kv_heads,
                     steps,
                     spec.head_size,
                     worker.device,
                     worker.dtype,
                 )
-            self.attention_session = MLUBeamSession(width, steps, pools)
+            # The shared attention facade writes one flat request-major row
+            # range. Each request owns W consecutive rows in this MLU pool.
+            self.attention_session = MLUBeamSession(width, steps, pools, batch_size=batch_size)
         session = self.attention_session
         session.decode_step = metadata.decode_step
-        prompt = metadata.num_prompt_tokens
-        position = prompt + metadata.decode_step
+        prompts = view.num_prompt_tokens_by_request
+        positions_by_request = tuple(prompt + metadata.decode_step for prompt in prompts)
+        seq_lens = tuple(position + 1 for position in positions_by_request)
         device = worker.device
-        ids = self.state.tokens[:, -1].contiguous()
+        ids = self.state.tokens[:, :, -1].reshape(rows).contiguous()
         # Native MLU RoPE consumes int32 positions; preserve its buffer contract.
-        positions = worker.input_buffers.positions.new_full((width,), position)
-        blocks = torch.tensor([metadata.kv_blocks[0]], dtype=torch.int32, device=device)
-        query = torch.tensor([0, width], dtype=torch.int32, device=device)
-        lengths = torch.tensor([position + 1], dtype=torch.int32, device=device)
-        slots = torch.full((width,), -1, dtype=torch.int64, device=device)
+        positions = worker.input_buffers.positions.new_tensor(
+            positions_by_request
+        ).repeat_interleave(width)
+        max_blocks = max(len(blocks) for blocks in metadata.kv_blocks)
+        blocks = torch.tensor(
+            [list(blocks) + [0] * (max_blocks - len(blocks)) for blocks in metadata.kv_blocks],
+            dtype=torch.int32,
+            device=device,
+        )
+        query = torch.arange(batch_size + 1, dtype=torch.int32, device=device) * width
+        lengths = torch.tensor(seq_lens, dtype=torch.int32, device=device)
+        slots = torch.full((rows,), -1, dtype=torch.int64, device=device)
         attention = BeamAttentionMetadata(
-            num_actual_tokens=width,
+            num_actual_tokens=rows,
             max_query_len=width,
             query_start_loc=query,
-            max_seq_len=position + 1,
+            max_seq_len=max(seq_lens),
             seq_lens=lengths,
             block_table=blocks,
             slot_mapping=slots,
             is_beam_decode=True,
             beam_session=session,
-            prefix_indices=torch.arange(width, dtype=torch.int64, device=device),
-            num_prefix_indices=width,
+            prefix_indices=torch.arange(rows, dtype=torch.int64, device=device),
+            num_prefix_indices=rows,
             prefix_cu_seqlens_q_device=query,
-            prefix_seqlens_kv_device=torch.tensor([prompt], dtype=torch.int32, device=device),
+            prefix_seqlens_kv_device=torch.tensor(prompts, dtype=torch.int32, device=device),
             prefix_block_table=blocks,
             prefix_max_q_len=width,
-            prefix_max_seq_len=prompt,
+            prefix_max_seq_len=max(prompts),
             suffix_max_q_len=1,
             block_size=spec.block_size,
             incremental_suffix_kv_len=metadata.decode_step + 1,
@@ -357,30 +513,35 @@ class MLUEagerBeamStageRunner:
         by_layer: dict[str, Any] = dict.fromkeys(group.layer_names, attention)
         by_layer[COMMON_METADATA_STR] = _build_decode_common_metadata(
             width=width,
-            seq_len=position + 1,
+            seq_lens=seq_lens,
             positions=positions,
             prefix_blocks=blocks,
             slots=slots,
         )
         with (
+            # Native CNNL reductions can depend on the matrix height (notably
+            # the MLP down projection). Small BF16 changes alter Beam ranks.
+            # Keep W-row products per prompt; attention still sees B * W rows.
+            _DecodeMatmulMode(batch_size, width) if batch_size > 1 else nullcontext(),
+            _RequestNormMode((width,) * batch_size) if batch_size > 1 else nullcontext(),
             set_forward_context(
                 by_layer,
                 worker.vllm_config,
-                num_tokens=width,
-                batch_descriptor=BatchDescriptor(num_tokens=width),
+                num_tokens=rows,
+                batch_descriptor=BatchDescriptor(num_tokens=rows),
                 slot_mapping=dict.fromkeys(group.layer_names, slots),
                 skip_compiled=True,
             ),
             set_sp_forward_context(
                 by_layer,
                 worker.vllm_config,
-                width,
+                rows,
                 positions=positions,
                 model=worker.model,
             ),
         ):
             hidden = worker.model(input_ids=ids, positions=positions)
-        return worker.model.compute_logits(hidden)
+        return self._compute_logits(hidden, rows_per_request=width)
 
     def sample(self, grammar_output: Any = None) -> Any:
         if self.execution_error is not None:
@@ -397,17 +558,28 @@ class MLUEagerBeamStageRunner:
                 torch.tensor([metadata.beam_params.temperature], device=self.logits.device),
                 view.candidate_top_k,
             )
-            parents = self.state.advance(candidates, view.beam_width, final=metadata.is_last_stage)
+            parents = self.state.advance(
+                candidates,
+                view.beam_width,
+                batch_size=view.batch_size,
+                final=metadata.is_last_stage,
+            )
             if self.attention_session is not None and not metadata.is_last_stage:
                 # Read each parent's complete valid suffix before overwriting.
                 # Device index_select materializes a separate tensor, so repeated
                 # parents and cycles cannot overwrite data needed by another row.
                 extent = metadata.decode_step + 1
+                # Parent indices are local to each prompt. Offset them before
+                # gathering the flat [B * W, ...] suffix storage.
+                offsets = (
+                    torch.arange(view.batch_size, device=parents.device)[:, None] * view.beam_width
+                )
+                parent_rows = (parents + offsets).flatten()
                 for pool in self.attention_session.pools:
                     if pool is not None:
                         for cache in (pool.unshared_key, pool.unshared_value):
                             valid = cache[0, :, :, :extent]
-                            valid.copy_(valid.index_select(0, parents))
+                            valid.copy_(valid.index_select(0, parent_rows))
             terminal = self._terminal_result() if metadata.is_last_stage else None
             if metadata.is_last_stage:
                 self.close()
@@ -422,11 +594,12 @@ class MLUEagerBeamStageRunner:
 
             from vllm.v1.outputs import ModelRunnerOutput
 
-            req_id = metadata.request_ids[0]
             output = ModelRunnerOutput(
-                req_ids=[req_id],
-                req_id_to_index={req_id: 0},
-                sampled_token_ids=[[0]],
+                req_ids=list(metadata.request_ids),
+                req_id_to_index={
+                    req_id: index for index, req_id in enumerate(metadata.request_ids)
+                },
+                sampled_token_ids=[[0] for _ in metadata.request_ids],
             )
             setattr(
                 output,
@@ -459,28 +632,35 @@ class MLUEagerBeamStageRunner:
         tokens = self.state.tokens.cpu().tolist()
         scores = self.state.scores.cpu().tolist()
         parents = self.state.parents.cpu().tolist()
-        sequences = tuple(
-            BeamOutputSequence(
-                tuple(tokens[index]),
-                score if options.include_cumulative_logprob else None,
-                tuple(parents[index]) if options.include_parent_beam_indices else (),
-                "length",
-                None,
-            )
-            for index, score in enumerate(scores)
-            if math.isfinite(score)
-        )[: options.num_return_sequences]
+        outputs = []
+        failure = None
+        for item_index, item in enumerate(request.items):
+            sequences = tuple(
+                BeamOutputSequence(
+                    tuple(tokens[item_index][index]),
+                    score if options.include_cumulative_logprob else None,
+                    tuple(parents[item_index][index])
+                    if options.include_parent_beam_indices
+                    else (),
+                    "length",
+                    None,
+                )
+                for index, score in enumerate(scores[item_index])
+                if math.isfinite(score)
+            )[: options.num_return_sequences]
+            if not sequences:
+                failure = BeamBatchFailure(
+                    "no_valid_beams", "No finite Beam candidates", item_index
+                )
+                break
+            outputs.append(BeamRequestOutput(item_index, item.request.request_id, sequences))
         # All admitted paths have equal length and ignore stop tokens, so length
         # normalization cannot change the final score ordering.
         result = BeamBatchResult(
             request.protocol_version,
             request.batch_id,
-            BeamBatchOutput((BeamRequestOutput(0, request.items[0].request.request_id, sequences),))
-            if sequences
-            else None,
-            None
-            if sequences
-            else BeamBatchFailure("no_valid_beams", "No finite Beam candidates", 0),
+            BeamBatchOutput(tuple(outputs)) if failure is None else None,
+            failure,
         )
         validate_terminal_beam_batch_result(request, result)
         return result

@@ -36,12 +36,12 @@ def make_worker():
     return worker
 
 
-def make_owner(worker, monkeypatch, request_id, *, terminal):
+def make_owner(worker, monkeypatch, request_ids, *, terminal):
     owner = mlu.MLUEagerBeamStageRunner(worker)
-    owner.logits = torch.zeros((1, 4))
+    owner.logits = torch.zeros((len(request_ids), 4))
     owner.pending = SimpleNamespace(
         session_id="session",
-        request_ids=(request_id,),
+        request_ids=request_ids,
         beam_params=SimpleNamespace(temperature=0.0),
         is_last_stage=terminal,
         dispatch_id=0,
@@ -52,7 +52,12 @@ def make_owner(worker, monkeypatch, request_id, *, terminal):
     monkeypatch.setattr(
         mlu.BeamBatchExecutionView,
         "from_stage_metadata",
-        lambda _: SimpleNamespace(num_execution_rows=1, candidate_top_k=2, beam_width=2),
+        lambda _: SimpleNamespace(
+            num_execution_rows=len(request_ids),
+            candidate_top_k=2,
+            beam_width=2,
+            batch_size=len(request_ids),
+        ),
     )
     monkeypatch.setattr(owner, "_terminal_result", lambda: object())
 
@@ -63,40 +68,46 @@ def make_owner(worker, monkeypatch, request_id, *, terminal):
     return owner
 
 
-def test_terminal_results_release_native_capacity_before_acknowledging(monkeypatch):
+@pytest.mark.parametrize("batch_size", [1, 4])
+def test_terminal_results_release_native_capacity_before_acknowledging(monkeypatch, batch_size):
     worker = make_worker()
-    # Keep one unrelated resident request while reusing the other slot more
-    # times than the worker's total capacity. A missing cleanup fails here.
+    # Keep an unrelated resident request while repeatedly reusing every
+    # batch member's slot. A missing cleanup fails on the next iteration.
     for number in range(5):
-        assert len(worker.live) < 2
-        request_id = f"native-{number}"
-        worker.live.add(request_id)
-        owner = make_owner(worker, monkeypatch, request_id, terminal=True)
+        assert len(worker.live) == 1
+        request_ids = tuple(f"native-{number}-{index}" for index in range(batch_size))
+        worker.live.update(request_ids)
+        owner = make_owner(worker, monkeypatch, request_ids, terminal=True)
         output = owner.sample()
         receipt = getattr(output, GR_WORKER_RESULT_ATTR)["session"]
         assert receipt.resources_released
         assert owner.closed
         assert worker.live == {"unrelated-request"}
+        assert output.req_ids == list(request_ids)
+        assert output.req_id_to_index == {
+            request_id: index for index, request_id in enumerate(request_ids)
+        }
     assert worker.finish_requests.call_count == 5
 
 
 def test_nonterminal_result_keeps_native_request(monkeypatch):
     worker = make_worker()
     worker.live.add("native")
-    owner = make_owner(worker, monkeypatch, "native", terminal=False)
+    owner = make_owner(worker, monkeypatch, ("native",), terminal=False)
     output = owner.sample()
     assert not getattr(output, GR_WORKER_RESULT_ATTR)["session"].resources_released
     assert worker.live == {"unrelated-request", "native"}
     worker.finish_requests.assert_not_called()
 
 
-def test_explicit_retirement_uses_native_id_without_mutating_scheduler_frame():
+@pytest.mark.parametrize("request_ids", [("native",), ("native-0", "native-1", "native-2")])
+def test_explicit_retirement_uses_native_id_without_mutating_scheduler_frame(request_ids):
     worker = make_worker()
-    worker.live.add("native")
+    worker.live.update(request_ids)
     owner = SimpleNamespace(
         closed=False,
         pending=None,
-        previous=SimpleNamespace(session_id="session", owner_generation=1, request_ids=("native",)),
+        previous=SimpleNamespace(session_id="session", owner_generation=1, request_ids=request_ids),
         close=Mock(),
     )
     worker._gr_mlu_stage_runner = owner

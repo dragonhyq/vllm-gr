@@ -182,8 +182,10 @@ Risk: `high`; process roles: `engine_core`, `worker`
 
 MLU execution belongs to `beam_attn_mlu.py`. The facade selects native TMO
 LBHNC cache views for MLU; CUDA/NPU retain their existing layouts and execution.
-The MLU adapter supports eager FP16/BF16 attention for one Beam session and
-reuses vendor operations. It does not implement runner stages or graph replay.
+The MLU adapter supports eager FP16/BF16 attention for multiple prompts in one
+Beam session and reuses vendor operations. Each prompt retains its own paged
+prefix; suffix rows use the session's request-major ordering. The attention
+adapter does not implement runner stages or graph replay.
 Device-probe evidence and remaining limits are recorded in
 [MLU compatibility tracking](mlu_compatibility_tracking.md).
 
@@ -255,9 +257,12 @@ Torch-only unconstrained selector. Native V2 Prefill supplies hidden states;
 MLU Decode uses existing attention operations, with vendor common metadata for
 physical Beam rows alongside GR layer metadata. Terminal output and explicit
 retirement synchronize before releasing the owner. Model reload and shutdown
-close its resources. Only single-prompt, fixed-width, unconstrained eager
-execution is implemented; real-request validation and remaining boundaries
-are recorded in [MLU tracking](mlu_compatibility_tracking.md).
+close its resources. Fixed-width, unconstrained eager execution supports one
+to eight prompts per session. Beam selection, parent histories and KV reorder
+remain independent per prompt, and terminal results preserve input order.
+The MLU runner and attention adapter own this batching; shared dispatch and
+CUDA/Ascend execution are unchanged. Real-request validation and remaining
+boundaries are recorded in [MLU tracking](mlu_compatibility_tracking.md).
 
 ### GR-PATCH-024 - MLU additional_config Filter
 

@@ -395,6 +395,10 @@ patches:
     validator_or_test:
       - vllm_gr.v1.worker.mlu.runner_installer.is_patched
       - vllm_gr.v1.worker.mlu.model_runner_patch.is_patched
+      - tests/v1/worker/test_mlu_beam_batch.py
+      - tests/v1/worker/test_mlu_beam_stage_lifecycle.py
+      - tests/system/check_mlu_attention_math.py
+      - tests/system/check_mlu_beam_batch.py
     process_roles: [main, engine_core, worker]
     target: vllm_mlu.v1.worker.gpu_worker.MLUWorker.init_device and vllm_mlu.v1.worker.gpu.model_runner.MLUModelRunner lifecycle methods
     risk: critical

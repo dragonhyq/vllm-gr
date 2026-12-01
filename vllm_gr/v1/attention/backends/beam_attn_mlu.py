@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Eager MLU Beam attention using existing TMO and Torch operations.
 
-This adapter supports unquantized decoder attention and one Beam session per
-dispatch. Sequence metadata is read on the host; graph capture is unsupported.
+This adapter supports unquantized decoder attention and batched prompts in one
+Beam session. Sequence metadata is read on the host; graph capture is unsupported.
 """
 
 from typing import Any
@@ -256,8 +256,8 @@ def cascade_attention(
     pool = resolve_beam_pool(metadata, beam_pool)
     rows = metadata.num_prefix_indices
     width = getattr(session, "attention_width", session.beam_width)
-    if rows != width or metadata.prefix_block_table.shape[0] != 1:
-        raise NotImplementedError("MLU eager Beam attention currently supports one session")
+    if rows != width or metadata.prefix_block_table.shape[0] != getattr(session, "batch_size", 1):
+        raise ValueError("MLU Beam attention rows do not match the prompt batch")
     step = session.decode_step
     slot = session.slot
     if not 0 <= step < pool.max_decode_steps or not 0 <= slot < pool.unshared_key.shape[0]:
