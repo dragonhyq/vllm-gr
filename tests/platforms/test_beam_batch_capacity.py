@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Provider extensions must not widen CUDA/Ascend admission or allocation."""
 
+from collections.abc import Callable
 from types import SimpleNamespace
 
 import msgspec
@@ -26,8 +27,10 @@ from vllm_gr.v1.beam.dispatch import (
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
 
-@pytest.mark.parametrize("service", [CudaConfigService, AscendConfigService, MLUConfigService])
-@pytest.mark.parametrize("size", [8, 9, 16, 32, 33])
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "service", [CudaConfigService, AscendConfigService, MLUConfigService]
+)
+@pytest.mark.parametrize("size", [8, 9, 16, 32, 33])  # type: ignore[misc]
 def test_backend_batch_admission_and_worker_transport(
     monkeypatch: pytest.MonkeyPatch, service: type[policy.BackendConfigService], size: int
 ) -> None:
@@ -61,7 +64,7 @@ def test_backend_batch_admission_and_worker_transport(
         num_prompt_tokens_by_request=(3,) * size,
     )
     output = SimpleNamespace(**{GR_STAGE_OUTPUT_ATTR: {request.batch_id: metadata}})
-    checks = (
+    checks: tuple[Callable[[], object], ...] = (
         lambda: DeploymentOptions(beam_batch_sizes=(size,)),
         lambda: validate_dispatch_request(request),
         lambda: validate_dispatch_session(output),

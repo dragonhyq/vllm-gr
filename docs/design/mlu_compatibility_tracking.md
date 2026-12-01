@@ -1272,3 +1272,72 @@ Intermediate failures and operand captures remain under
 This establishes functional parity for the recorded MLU cases. Dataset Recall,
 throughput, graph replay, CUDA/Ascend hardware and full-suite validation were
 not run for this change; exact cross-backend ranking remains open as above.
+
+## Beam batches through 32 prompts
+
+The MLU configuration service extends host admission to 32 prompts. Shared
+CUDA/Ascend admission, default batch sizes, graph capture policy, and allocation
+bounds remain at their previous values. Offline Beam submits the whole prompt
+list once; grouped HTTP requires the corresponding `gr.beam_batch_sizes` entry.
+This does not change the existing MLU per-prompt projection and normalization
+operations used to preserve numerical consistency.
+
+Validation on 2026-12-01 used the runtime implementation in `56053ab`,
+MLU590-M9DK card 1 (80 GiB), Qwen3-8B BF16, native ModelRunner V2, eager
+execution, and TP/PP/DP/CP=1. The engine used 32 logical request slots, a
+16384-token Prefill budget, a 2048-token context limit, 90% device memory
+utilization, and a 150-token Beam generation capacity. Width three gives
+96 physical Decode rows.
+
+The workload matches the requested synthetic token-ID-1 prompts: 32 prompts
+per call, three warmups and five measured calls per case, with prefix caching
+enabled. Latency includes the complete offline API and full output
+materialization, with device synchronization at the timing boundaries.
+
+| Input/output tokens | Median batch latency (s) | Best-beam-equivalent tokens/s | All-returned tokens/s |
+| --- | --- | --- | --- |
+| 300/50 | 25.0316 | 63.9192 | 191.7576 |
+| 400/100 | 50.8047 | 62.9863 | 188.9589 |
+| 500/150 | 76.3511 | 62.8674 | 188.6023 |
+
+Every one of the 24 calls submitted exactly one 32-item Beam session and
+returned three sequences per prompt at the requested length. The five measured
+output hashes matched within each case. Identical prompts produced identical
+ranked results, and each prompt had three distinct continuations. Peak sampled
+device memory was 71.74 GiB. These are warmed-cache performance measurements;
+they do not establish natural-language accuracy. TTFT and TPOT are unavailable
+from the final-output-only API and were not estimated.
+
+Reproduce with the [MLU benchmark](../../benchmarks/qwen/README.md#mlu-batch-32).
+Raw latencies, output IDs/hashes, configuration, model manifest, device samples,
+and source patch are saved under
+`/vllm_gr_all/artifacts/mlu-batch32-20261201/`. The benchmark started before
+commit: its metadata names base `e79204f`, and `candidate.patch` records the
+candidate source subsequently committed as `56053ab`.
+
+A separate native greedy process on the same card used the same model,
+prompt lengths, batch size, eager mode, prefix caching, warmups, and measured
+iteration count. Its median latencies were 1.2927 s (300/50), 2.5526 s (400/100), 3.7679 s (500/150).
+All five measured output hashes matched in each greedy case. Greedy returns
+one continuation per prompt, while Beam returns three; this comparison does
+not establish performance parity with native vLLM Beam search, which was not
+measured. The GR MLU path retains its per-prompt projection/normalization
+operations; this change establishes capacity, not a throughput optimization.
+
+Online validation used OneRec-1.7B BF16, width 128, eager ModelRunner V2,
+and the same MLU card. All 45 HTTP calls passed (26752 ranked sequences),
+including a cold 32-prompt batch, 32 individual reference requests, reversed
+cached batches of sizes 1, 2, 4, 8, 9, 16, 31, and 32, concurrent sessions,
+and duplicate-prompt batches. Batched text and token IDs matched individual
+requests exactly, in rank and prompt order. Server logs confirmed each grouped
+call created one session. Reproduce with
+`tests/system/check_mlu_beam_batch.py --batch-size 32` and a server whose
+configured batch sizes include those listed above.
+
+Host validation passed 190 distinct focused cases covering provider admission,
+configuration, dispatch, MLU selection, HTTP routing, import isolation, and
+patch inventory. One additional CUDA import-initialization test failed on both
+base and candidate because this MLU vLLM 0.33 installation does not satisfy the
+CUDA provider's 0.30 pin. Runtime mypy checks passed for four changed source
+files; strict checks passed for the new capacity tests and updated HTTP tests.
+CUDA/Ascend accelerator execution and graph replay were not run here.

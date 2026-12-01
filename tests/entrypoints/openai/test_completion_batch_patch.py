@@ -357,8 +357,10 @@ def test_batch_policy_selects_fixed_http_sizes(
         assert not serving.beam_calls and serving.render_calls == 0
 
 
-@pytest.mark.l1
-@pytest.mark.parametrize("max_seqs, token_budget", [(32, 16000), (31, 16000), (32, 15999)])
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "max_seqs, token_budget", [(32, 16000), (31, 16000), (32, 15999)]
+)
 def test_mlu_32_prompts_form_one_session_with_sufficient_native_capacity(
     make_serving: Callable[..., _BatchSelf],
     make_request: Callable[..., Any],

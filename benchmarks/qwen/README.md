@@ -35,6 +35,9 @@ reported both as best-beam-equivalent tokens (32 times output length) and
 all returned tokens (96 times output length for Beam). TTFT and TPOT are
 unavailable in this final-output-only measurement; no estimates are used.
 
+See the [recorded MLU results](../../docs/design/mlu_compatibility_tracking.md#beam-batches-through-32-prompts)
+for batch-32 measurements and online parity validation.
+
 ## Quick start
 
 ```bash
