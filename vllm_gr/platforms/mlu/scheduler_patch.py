@@ -70,7 +70,7 @@ def validate_mlu_scheduler_patch(config: Any) -> str | None:
     return validate_scheduler_patch(scheduler_cls=scheduler_cls)
 
 
-def install_mlu_scheduler_patch(config: Any) -> int:
+def install_mlu_scheduler_patch(config: Any) -> None:
     """Wrap vendor scheduling after plugin loading without replacing its algorithm."""
     from vllm.platforms import current_platform
 
@@ -78,7 +78,7 @@ def install_mlu_scheduler_patch(config: Any) -> int:
         current_platform.device_type != "mlu"
         or GRConfig.from_vllm_config(config).beam_max_width is None
     ):
-        return 0
+        return
 
     from vllm_mlu.v1.core.sched.async_scheduler import AsyncScheduler
 
@@ -90,10 +90,8 @@ def install_mlu_scheduler_patch(config: Any) -> int:
             "MLU Beam scheduling currently requires the vendor AsyncScheduler"
         )
 
-    was_installed = validate_mlu_scheduler_patch(config) is None
     scheduler_cls._gr_admission_queue_context = mlu_admission_queues
     apply_scheduler_patch(scheduler_cls=scheduler_cls)
     error = validate_mlu_scheduler_patch(config)
     if error is not None:
         raise RuntimeError(error)
-    return int(not was_installed)
