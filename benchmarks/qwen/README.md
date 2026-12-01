@@ -7,6 +7,37 @@ is the verified example below.
 This benchmark runs the offline `GRLLM.beam_search` API directly from a
 vllm-gr checkout. It does not depend on gr-inference or an API server.
 
+## MLU batch 32
+
+`benchmark_mlu_batch.py` runs Qwen3-8B BF16 with TP=1, 32 prompts, Beam width
+three, and input/output lengths 300/50, 400/100, and 500/150. Each case has
+three warmups and five measured iterations. Run each mode in its own process:
+
+```bash
+CN_VISIBLE_DEVICES=1 VLLM_USE_V2_MODEL_RUNNER=1 \
+VLLM_WORKER_MULTIPROC_METHOD=spawn PYTHONPATH="$PWD" \
+python benchmarks/qwen/benchmark_mlu_batch.py \
+  --model /path/to/Qwen3-8B --mode gr-beam --output results/mlu-gr-beam
+```
+
+Use `--mode greedy` for native greedy decoding or `--mode native-beam` for
+native vLLM Beam search. The script uses eager execution, 32 logical request
+slots, a 16384-token Prefill budget, and 90% device memory utilization. GR
+forms one 32-prompt session; its width-three Decode has 96 physical rows.
+Model loading and warmups are excluded from median end-to-end latency.
+
+The workload uses identical prompts containing token ID 1, with prefix
+caching enabled. These are warmed-cache measurements, not natural-language
+accuracy tests or cold-cache throughput. Every output is checked for the
+requested prompt count, returned sequence count, and exact output length.
+JSON/CSV include all measured latencies and output hashes. Token rates are
+reported both as best-beam-equivalent tokens (32 times output length) and
+all returned tokens (96 times output length for Beam). TTFT and TPOT are
+unavailable in this final-output-only measurement; no estimates are used.
+
+See the [recorded MLU results](../../docs/design/mlu_compatibility_tracking.md#beam-batches-through-32-prompts)
+for batch-32 measurements and online parity validation.
+
 ## Quick start
 
 ```bash

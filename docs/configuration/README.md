@@ -162,7 +162,9 @@ or the [Ascend Beam example](../user_guide/beam_search_npu.md#configuration-and-
 
 - `gr.beam_batch_sizes` selects the prompt counts eligible for one atomic
   multi-prompt HTTP completion. The default is `[1, 2, 4]`. Add `8` to enable
-  the maximum size. Separate HTTP requests are not combined to fill a batch.
+  the CUDA/Ascend maximum size. Eager MLU supports up to 32; include `32`
+  explicitly for grouped HTTP completions of that size. Separate HTTP
+  requests are not combined to fill a batch.
   Both CUDA model runners use this list for Prefill and Decode graph capture.
   Ascend has separate Decode graph settings.
 - `max-num-seqs` must cover the number of prompts in the Beam batch. For

@@ -116,7 +116,10 @@ class DeploymentOptions:
             if type(value) is not int or value < 1:
                 raise ValueError(f"gr.{key} requires a positive integer")
         if any(v > 8 for v in self.beam_batch_sizes):
-            raise ValueError("GR beam batch sizes must be in 1..8")
+            from vllm_gr.platforms.config import validate_beam_batch_size
+
+            for batch_size in self.beam_batch_sizes:
+                validate_beam_batch_size(batch_size)
         if self.topk_keep > 256 or self.topk_select not in ("i32", "i64", "flash"):
             raise ValueError(
                 "gr.topk_keep must be in 1..256 and topk_select must be i32, i64 or flash"

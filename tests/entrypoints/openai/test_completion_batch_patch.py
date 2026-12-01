@@ -357,6 +357,44 @@ def test_batch_policy_selects_fixed_http_sizes(
         assert not serving.beam_calls and serving.render_calls == 0
 
 
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "max_seqs, token_budget", [(32, 16000), (31, 16000), (32, 15999)]
+)
+def test_mlu_32_prompts_form_one_session_with_sufficient_native_capacity(
+    make_serving: Callable[..., _BatchSelf],
+    make_request: Callable[..., Any],
+    delegate: list[Any],
+    monkeypatch: pytest.MonkeyPatch,
+    max_seqs: int,
+    token_budget: int,
+) -> None:
+    from vllm_gr.config import GRConfig, gr_config_to_mapping
+    from vllm_gr.config.parser import load_gr_config
+    from vllm_gr.platforms import config as policy
+    from vllm_gr.platforms.mlu.config import MLUConfigService
+
+    monkeypatch.setattr(policy, "engine_config_service", MLUConfigService)
+    monkeypatch.setattr(patch_module, "GRConfig", GRConfig)
+    serving = make_serving(
+        engine_inputs=list(range(32)),
+        prompt_lengths=dict.fromkeys(range(32), 500),
+        max_num_seqs=max_seqs,
+        max_num_batched_tokens=token_budget,
+    )
+    config = load_gr_config(overrides={"beam_batch_sizes": [32]})
+    serving.engine_client.vllm_config.additional_config = {"vllm_gr": gr_config_to_mapping(config)}
+    request = make_request(prompt=["a"] * 32)
+    result = asyncio.run(create_completion_batch_dispatch(serving, request))
+    if max_seqs >= 32 and token_budget >= 16000:
+        assert result == "response-for-32"
+        assert [call["prompt"] for call in serving.beam_calls] == [list(range(32))]
+        assert not delegate
+    else:
+        assert result == "original" and delegate == [request]
+        assert not serving.beam_calls
+
+
 def test_different_lengths_can_share_the_real_generation_budget(
     make_serving: Callable[..., _BatchSelf],
     make_request: Callable[..., Any],

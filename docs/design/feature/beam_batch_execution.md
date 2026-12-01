@@ -65,7 +65,7 @@ step.
 | --- | --- |
 | Request identity and encoding | Item indices start at zero and are contiguous. Native IDs are unique within the batch. The first ID equals the batch ID. Each prompt is a nonempty, contiguous, one-dimensional CPU array of nonnegative `int64` token IDs. |
 | Request form | Rejects `prompt_embeds`, `mm_features`, empty prompts and LoRA. Requires `ignore_eos=true`, `sampling_params.max_tokens` equal to `beam_params.max_tokens`, and `n=1`. EngineCore also clears native stop tokens. |
-| Engine capacity | Dispatch accepts one to eight prompts within native request, Prefill token, context and KV limits. The request beam width must equal the engine's fixed startup beam width. |
+| Engine capacity | Dispatch accepts one to eight prompts on CUDA/Ascend and one to 32 on eager MLU, within native request, Prefill token, context and KV limits. The request beam width must equal the engine's fixed startup beam width. |
 | Dynamic widths | `dynamic_beam_widths` and `per_parent_beam_widths` must be tuples of length `max_tokens`; `max_tokens` must be 1 to 3 when either is set. Entries must be positive and at most the beam width, the first per-parent width must equal the first retained width, and each stage must satisfy `input_width * per_parent >= output_width`. |
 | Device and catalog | Ascend budgets Decode rows at the largest input width across Decode stages. Table-constrained requests must match the table depth and fit its candidate capacity. |
 | Output options | Candidate width counts expansions per parent. Retained width counts survivors per prompt. The final retained width bounds `num_return_sequences`. |
@@ -107,10 +107,23 @@ list can still pass admission. On CUDA V2, that batch can replay a PIECEWISE
 Prefill graph if its token bucket was captured. PIECEWISE uses the token
 bucket alone and can serve different admitted request counts.
 
+Eager MLU admits one through 32 prompts per Beam session. Set
+`gr.beam_batch_sizes` to include `32` to group a 32-prompt HTTP completion;
+offline `GRLLM.beam_search` submits its complete prompt list as one session.
+The MLU provider extends host admission only. CUDA and Ascend retain their
+one-through-eight admission bounds, graph policy, and allocation sizes.
+The shared `SUPPORTED_BEAM_BATCH_SIZES` allocation bound remains unchanged.
+
 Size `max-num-seqs` for logical requests and `max-num-batched-tokens` for the
 Prefill workload and, on Ascend, the peak Decode row count. See the
 [batch and token budgets](../../configuration/README.md#batch-sizes-and-token-budgets)
 and [OneRec walkthrough](../../user_guide/onerec_quickstart.md).
+
+For 32 prompts of 500 tokens on MLU, use at least 32 logical request slots
+and 16000 Prefill tokens. Beam width three gives 96 physical Decode rows.
+MLU still requires eager execution, a fixed width, unconstrained text
+generation, and TP/PP/DP/CP equal to one. See the
+[MLU benchmark](../../../benchmarks/qwen/README.md#mlu-batch-32).
 
 ## Performance
 
