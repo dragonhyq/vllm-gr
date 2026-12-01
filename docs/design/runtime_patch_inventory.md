@@ -319,10 +319,9 @@ Risk: `critical`; process roles: `main`, `engine_core`
 The provider resolves the scheduler from native configuration and applies the
 shared GR scheduler installer to the vendor `AsyncScheduler`. Its inherited
 vendor `schedule` algorithm is retained inside the wrapper, including the
-`throttle_prefills` argument. Configuration finalization and child startup
-validate this actual class, since checking the upstream base misses vendor
-overrides. Non-Beam configurations pass through; other scheduler classes are
-not admitted by this MLU adapter.
+`throttle_prefills` argument. Configuration finalization validates the vendor
+class. The MLU Beam child plan checks this class after its four shared steps
+and repairs missing hooks. Beam on MLU requires the vendor `AsyncScheduler`.
 
 The same installer binds and validates an MLU admission queue context. It filters
 `waiting` and `kv_holding_waiting`, plus the visible `deferred_waiting` count,

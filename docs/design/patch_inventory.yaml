@@ -450,9 +450,10 @@ patches:
     owner: vllm_gr/platforms/mlu/scheduler_patch.py
     shared_helpers: vllm_gr/v1/core/sched/scheduler_patch.py and beam_async_scheduler.py
     installer: vllm_gr.platforms.mlu.scheduler_patch.install_mlu_scheduler_patch
-    activation: MLU Beam configuration finalization and spawned EngineCore entry after vendor plugins and the shared child patch plan
+    activation: MLU Beam configuration finalization and the final step of the MLU child plan after vendor plugin loading
     validator_or_test:
       - vllm_gr.platforms.mlu.scheduler_patch.validate_mlu_scheduler_patch
+      - tests/patch/test_mlu_engine_core_patch.py::test_mlu_scheduler_in_child_plan
     process_roles: [main, engine_core]
     target: vllm_mlu.v1.core.sched.async_scheduler.AsyncScheduler selected by native SchedulerConfig, including its _gr_admission_queue_context binding
     risk: critical

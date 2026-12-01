@@ -297,10 +297,10 @@ following the Ascend entrypoint pattern. It must remain module-level so spawn
 can import it independently of the parent's patched class state.
 
 In the child, install the vendor config filter, import `vllm_mlu.mlu_hijack`,
-complete general-plugin loading, then install and validate the shared GR child
-plan and the selected MLU scheduler (GR-PATCH-027). Before delegating directly to
-`EngineCoreProc_MluHijack.run_engine_core`,
-verify that unwrapping `EngineCore.__init__` reaches the vendor initializer.
+complete general-plugin loading, then run the four shared GR child steps.
+For Beam, the MLU child appends a fifth step for its vendor scheduler (GR-PATCH-027).
+Before delegating to `EngineCoreProc_MluHijack.run_engine_core`, verify that
+unwrapping `EngineCore.__init__` reaches the vendor initializer.
 The vendor entrypoint's subsequent plugin-loading call is already satisfied.
 The initializer is executed once by normal engine construction, preserving
 vendor state and GR post-load readiness work.
@@ -349,9 +349,9 @@ that class to the shared GR installer and validator. The shared wrapper retains
 the original vendor algorithm and forwards `throttle_prefills`; existing
 inherited GR hooks are not wrapped twice.
 
-Install during MLU configuration finalization for the parent/in-process path,
-and reassert in the spawned child after vendor plugins and the common GR plan.
-The validator checks the configured class, not just the upstream scheduler.
+Install during MLU configuration finalization for the parent/in-process path.
+The final step in the MLU Beam child plan checks the configured vendor class
+and repairs missing hooks before engine construction.
 Only the standard vendor `AsyncScheduler` is admitted for Beam; an unrelated
 or custom scheduler is rejected. Non-Beam configurations are unchanged.
 

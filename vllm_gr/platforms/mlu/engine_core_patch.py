@@ -2,9 +2,32 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Compose vendor and GR EngineCore initialization in spawned MLU processes."""
 
+from functools import partial
 from importlib import import_module
 from inspect import unwrap
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+
+
+def _initialize_mlu_engine_core_beam_patches(vllm_config: "VllmConfig") -> None:
+    from vllm_gr.config import GRConfig
+    from vllm_gr.patch import BeamPatch, _engine_core_beam_patches, _initialize_beam_patch_plan
+
+    from .scheduler_patch import install_mlu_scheduler_patch, validate_mlu_scheduler_patch
+
+    patches = _engine_core_beam_patches()
+    if GRConfig.from_vllm_config(vllm_config).beam_max_width is not None:
+        # The selected vendor class overrides the upstream scheduler's schedule().
+        patches += (
+            BeamPatch(
+                name="mlu_scheduler",
+                apply=partial(install_mlu_scheduler_patch, vllm_config),
+                verify=partial(validate_mlu_scheduler_patch, vllm_config),
+            ),
+        )
+    _initialize_beam_patch_plan(patches)
 
 
 def run_mlu_engine_core(
@@ -24,17 +47,9 @@ def run_mlu_engine_core(
 
     load_general_plugins()
 
-    from vllm_gr.patch import initialize_engine_core_beam_patches
-
     # Plugin loading can replace previously installed methods. Revalidate the
     # complete child plan before the vendor entrypoint constructs any engine.
-    initialize_engine_core_beam_patches()
-
-    from .scheduler_patch import install_mlu_scheduler_patch
-
-    # The shared plan verifies the upstream base. MLU selects a separate class
-    # whose schedule override must be wrapped before any requests can run.
-    install_mlu_scheduler_patch(kwargs["vllm_config"])
+    _initialize_mlu_engine_core_beam_patches(kwargs["vllm_config"])
     if unwrap(EngineCore.__init__) is not EngineCore_MluHijack.__init__:
         raise RuntimeError("MLU EngineCore GR wrapper does not preserve vendor initialization")
 

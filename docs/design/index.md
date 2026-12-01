@@ -10,6 +10,8 @@ settings and supported combinations, see
 [configuration](../configuration/README.md) and
 [feature compatibility](../user_guide/feature_compatibility.md).
 
+The [MLU support rule](mlu_isolation.md) requires preserving CUDA and Ascend behavior.
+
 ## Feature design
 
 ### Requests and scheduling

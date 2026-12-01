@@ -59,6 +59,7 @@ nav:
     - Design:
       - design/index.md
       - design/architecture_overview.md
+      - design/mlu_isolation.md
       - Feature Design:
         - Requests and Scheduling:
           - design/feature/beam_batch_execution.md
