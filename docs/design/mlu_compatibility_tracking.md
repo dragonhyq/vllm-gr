@@ -1298,7 +1298,7 @@ removed. GR-PATCH-023 is retired; explicit subclasses own model lifecycle and
 Beam dispatch. GR-PATCH-028 keeps vLLM 0.33's native attention cache keyword in
 an MLU-only adapter. Native CUDA/Ascend integrations and the shared selector,
 platform interface, worker resource helpers and patch plans match the target
-branch. See [the isolation requirement](mlu_isolation.md).
+branch.
 
 Functional validation on 2026-12-01 used OneRec-1.7B, MLU590-M9DK, BF16, width
 128, V2, eager execution and the same vLLM 0.33.0+mlu0.18.0.pt214 runtime as the
