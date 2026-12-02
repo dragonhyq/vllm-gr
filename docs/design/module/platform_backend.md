@@ -158,5 +158,5 @@ The platform rejects unsupported constraint tables, xllm decode and SID-stage
 vocabulary configuration, requires V2, and publishes unconstrained Beam limits.
 Execution remains eager with constant Beam width. The MLU runner binds the MLU
 attention implementation at model load and participates in shared readiness
-checks. See the [runtime patch inventory](../runtime_patch_inventory.md) for
-compatibility hooks.
+checks. See the [MLU isolation rule](../mlu_isolation.md) and
+[runtime patch inventory](../runtime_patch_inventory.md) for compatibility hooks.
