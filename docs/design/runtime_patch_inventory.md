@@ -192,6 +192,66 @@ Installer: `vllm_gr.v1.worker.npu.kv_layout_patch.apply_npu_contiguous_kv_cache_
 
 Risk: `high`; process roles: `npu_worker`
 
+### GR-PATCH-024 - MLU additional_config filter
+
+Scope: `backend`; backend ID: `mlu`
+
+Owner: `vllm_gr/platforms/mlu/config_patch.py`
+
+Installer: `vllm_gr.platforms.mlu.config_patch.install_mlu_config_filter`
+
+MLUGRPlatform.prepare_gr_engine before native configuration, MLU EngineCore entry, and MLUGRWorker construction in spawned processes.
+
+Risk: `medium`; process roles: `main`, `engine_core`, `worker`
+
+### GR-PATCH-025 - MLU EngineCore process entry
+
+Scope: `backend`; backend ID: `mlu`
+
+Owner: `vllm_gr/platforms/mlu/platform.py and engine_core_patch.py`
+
+Installer: `vllm_gr.platforms.mlu.engine_core_patch.install_mlu_engine_core_entry`
+
+MLUGRPlatform.check_and_update_gr_config reasserts the process entrypoint after native configuration; the spawned entry loads vendor replacements and validates the shared and MLU child plan before construction.
+
+Risk: `high`; process roles: `main`, `engine_core`
+
+### GR-PATCH-026 - MLU NumPy staging
+
+Scope: `backend`; backend ID: `mlu`
+
+Owner: `vllm_gr/v1/worker/mlu/numpy_staging.py`
+
+Installer: `vllm_gr.v1.worker.mlu.numpy_staging.install_numpy_staging`
+
+MLUGRWorker.init_device before the native worker runner factory constructs MLUGRModelRunner.
+
+Risk: `high`; process roles: `worker`
+
+### GR-PATCH-027 - MLU selected scheduler
+
+Scope: `backend`; backend ID: `mlu`
+
+Owner: `vllm_gr/platforms/mlu/scheduler_patch.py`
+
+Installer: `vllm_gr.platforms.mlu.scheduler_patch.install_mlu_scheduler_patch`
+
+MLUGRPlatform.check_and_update_gr_config and the final step of the MLU child plan after vendor plugin loading.
+
+Risk: `critical`; process roles: `main`, `engine_core`
+
+### GR-PATCH-028 - MLU vLLM 0.33 attention selector
+
+Scope: `backend`; backend ID: `mlu`
+
+Owner: `vllm_gr/platforms/mlu/attention.py`
+
+Installer: `vllm_gr.platforms.mlu.attention.install_mlu_attention_selector`
+
+MLUGRPlatform.prepare_gr_engine after the shared GR attention selector is installed.
+
+Risk: `high`; process roles: `main`, `engine_core`, `worker`
+
 ## Retired patches
 
 Retired IDs stay in the YAML inventory for traceability. They have no active
@@ -205,3 +265,5 @@ installer and no entry in the checked list above.
 | `GR-PATCH-020` | `vllm.config.ModelConfig.maybe_untie_word_embeddings` | Model-specific tied-embedding compatibility was retired with its deployment recipe |
 
 | `GR-PATCH-002` | `NPUWorker.init_device` | Replaced by direct initialization in the `AscendGRWorker` subclass |
+
+| `GR-PATCH-023` | `MLUWorker.init_device` and native runner lifecycle | Replaced by `MLUGRWorker` and `MLUGRModelRunner` subclasses using the native runner factory |

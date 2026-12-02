@@ -299,6 +299,94 @@ patches:
   contract: npu-contiguous-prefix-kv-allocation
   removal_condition: Ascend exposes a backend contiguous-KV capability covering GR xllm without a native policy
     bridge
+- id: GR-PATCH-024
+  scope: backend
+  backend_id: mlu
+  owner: vllm_gr/platforms/mlu/config_patch.py
+  installer: vllm_gr.platforms.mlu.config_patch.install_mlu_config_filter
+  activation: MLUGRPlatform.prepare_gr_engine before native configuration, MLU EngineCore entry, and MLUGRWorker
+    construction in spawned processes
+  validator_or_test:
+  - vllm_gr.platforms.mlu.config_patch.is_mlu_config_filter_installed
+  - tests/platforms/test_mlu_integration.py::test_mlu_config_filter_restores_gr_snapshot_and_limits
+  process_roles:
+  - main
+  - engine_core
+  - worker
+  target: vllm_mlu.mlu_config.init_mlu_config
+  risk: medium
+  contract: mlu-additional-config-filter
+  removal_condition: native MLU config parsing accepts namespaced extension settings without interpreting them as
+    vendor fields
+- id: GR-PATCH-025
+  scope: backend
+  backend_id: mlu
+  owner: vllm_gr/platforms/mlu/platform.py and engine_core_patch.py
+  installer: vllm_gr.platforms.mlu.engine_core_patch.install_mlu_engine_core_entry
+  activation: MLUGRPlatform.check_and_update_gr_config reasserts the process entrypoint after native configuration;
+    the spawned entry loads vendor replacements and validates the shared and MLU child plan before construction
+  validator_or_test:
+  - vllm_gr.platforms.mlu.engine_core_patch.is_mlu_engine_core_entry_installed
+  process_roles:
+  - main
+  - engine_core
+  target: vllm.v1.engine.core.EngineCoreProc.run_engine_core
+  risk: high
+  contract: mlu-vendor-before-gr-engine-initialization
+  removal_condition: vendor and GR initialization have an ordered native extension point that preserves the complete
+    MLU initializer
+- id: GR-PATCH-026
+  scope: backend
+  backend_id: mlu
+  owner: vllm_gr/v1/worker/mlu/numpy_staging.py
+  installer: vllm_gr.v1.worker.mlu.numpy_staging.install_numpy_staging
+  activation: MLUGRWorker.init_device before the native worker runner factory constructs MLUGRModelRunner
+  validator_or_test:
+  - vllm_gr.v1.worker.mlu.numpy_staging.is_numpy_staging_installed
+  - tests/platforms/test_mlu_worker.py::test_mlu_subclass_preserves_native_initialization_and_factory
+  process_roles:
+  - worker
+  target: vllm.v1.worker.gpu.buffer_utils.StagedWriteTensor.stage_write and async_tensor_h2d
+  risk: high
+  contract: mlu-numpy-staging-with-native-write-length
+  removal_condition: native MLU V2 staging supports NumPy tokens with correct write lengths and bulk transfer
+- id: GR-PATCH-027
+  scope: backend
+  backend_id: mlu
+  owner: vllm_gr/platforms/mlu/scheduler_patch.py
+  shared_helpers: vllm_gr/v1/core/sched/scheduler_patch.py and beam_async_scheduler.py
+  installer: vllm_gr.platforms.mlu.scheduler_patch.install_mlu_scheduler_patch
+  activation: MLUGRPlatform.check_and_update_gr_config and the final step of the MLU child plan after vendor plugin
+    loading
+  validator_or_test:
+  - vllm_gr.platforms.mlu.scheduler_patch.validate_mlu_scheduler_patch
+  - tests/patch/test_mlu_engine_core_patch.py::test_mlu_scheduler_in_child_plan
+  process_roles:
+  - main
+  - engine_core
+  target: vllm_mlu.v1.core.sched.async_scheduler.AsyncScheduler selected by native SchedulerConfig, including its
+    _gr_admission_queue_context binding
+  risk: critical
+  contract: mlu-selected-scheduler-beam-dispatch
+  removal_condition: the selected native MLU scheduler invokes shared GR metadata and owner admission over its native
+    queues without a MLU wrapper
+- id: GR-PATCH-028
+  scope: backend
+  backend_id: mlu
+  owner: vllm_gr/platforms/mlu/attention.py
+  installer: vllm_gr.platforms.mlu.attention.install_mlu_attention_selector
+  activation: MLUGRPlatform.prepare_gr_engine after the shared GR attention selector is installed
+  validator_or_test:
+  - tests/platforms/test_mlu_integration.py::test_mlu_selector_keeps_native_cache_dtype_and_shared_custom_selection
+  process_roles:
+  - main
+  - engine_core
+  - worker
+  target: vllm.v1.attention.selector._cached_get_attn_backend
+  risk: high
+  contract: mlu-v033-native-attention-cache-key
+  removal_condition: The shared GR attention selector supports the pinned MLU native selector signature without
+    an MLU-only adapter
 retired_patches:
 - id: GR-PATCH-006
   historical_target: OpenAIServingModels.__init__
@@ -322,3 +410,10 @@ retired_patches:
 - id: GR-PATCH-002
   target: NPUWorker.init_device
   reason: AscendGRWorker inherits the native Worker and initializes AscendGRModelRunner directly.
+- id: GR-PATCH-023
+  historical_target: MLUWorker.init_device and MLUModelRunner lifecycle methods
+  reason: MLUGRWorker and MLUGRModelRunner now inherit native classes directly; the worker uses the vendor runner factory without mutating native classes.
+  replacement_coverage:
+  - tests/platforms/test_mlu_worker.py::test_mlu_subclass_preserves_native_initialization_and_factory
+  - tests/v1/worker/test_mlu_beam_stage_lifecycle.py::test_reload_waits_for_mlu_stage_sampling
+  - tests/system/check_mlu_beam_batch.py

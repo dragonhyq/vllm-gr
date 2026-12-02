@@ -12,6 +12,7 @@ import regex as re
 import yaml
 
 from tests.helpers.ascend_platform import AscendGRPlatform
+from tests.helpers.mlu_platform import MLUGRPlatform
 from tests.helpers.native_platform import native_platform
 
 
@@ -52,7 +53,7 @@ class _SyntheticAscendPlatform(AscendGRPlatform.native_platform_type):
 
 
 @pytest.mark.l1
-@pytest.mark.parametrize("backend_id", ["cuda", "ascend"])
+@pytest.mark.parametrize("backend_id", ["cuda", "ascend", "mlu"])
 def test_common_and_selected_platform_patch_ownership_is_unique(
     monkeypatch: pytest.MonkeyPatch, backend_id: str
 ) -> None:
@@ -65,12 +66,13 @@ def test_common_and_selected_platform_patch_ownership_is_unique(
     patches = inventory["patches"]
     assert all(
         (p["scope"] == "core" and p["backend_id"] is None)
-        or (p["scope"] == "backend" and p["backend_id"] in {"cuda", "ascend"})
+        or (p["scope"] == "backend" and p["backend_id"] in {"cuda", "ascend", "mlu"})
         for p in patches
     )
     platforms = {
         "cuda": native_platform("CUDA", "cuda"),
         "ascend": _SyntheticAscendPlatform(),
+        "mlu": MLUGRPlatform.native_platform_type(),
     }
     monkeypatch.setattr(vllm.platforms, "current_platform", platforms[backend_id])
     assert get_current_gr_platform().backend_id == backend_id
@@ -171,17 +173,21 @@ def test_engine_args_descriptor_contracts() -> None:
 
 
 def test_attention_selector_contracts() -> None:
+    from vllm.platforms import current_platform
     from vllm.v1.attention.backends.registry import (
         AttentionBackendEnum,
         register_backend,
     )
     from vllm.v1.attention.selector import _cached_get_attn_backend
 
-    assert _parameter_names(_cached_get_attn_backend) == [
+    expected = [
         "backend",
         "attn_selector_config",
         "num_heads",
     ]
+    if current_platform.device_type == "mlu":
+        expected.append("_run_kv_cache_dtype")
+    assert _parameter_names(_cached_get_attn_backend) == expected
     assert AttentionBackendEnum.CUSTOM is not None
     assert callable(register_backend)
 

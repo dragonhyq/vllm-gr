@@ -11,6 +11,8 @@ from importlib import metadata
 SUPPORTED_VLLM_VERSION = "0.30.0"
 SUPPORTED_VLLM_ASCEND_VERSION = "0.30.0rc2"
 SUPPORTED_TRITON_ASCEND_VERSION = "3.6.0"
+# Eager MLU execution uses the vendor vLLM 0.33 runtime.
+SUPPORTED_VLLM_MLU_VERSION = "0.33.0"
 
 
 def installed_version(distribution: str) -> str | None:

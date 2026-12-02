@@ -193,3 +193,23 @@ Retired IDs stay in the YAML inventory for traceability. Benchmark-only shims
 belong to their benchmark and do not participate in production startup. See
 the [installation guide](../../getting_started/installation/README.md) for
 supported runtime requirements.
+
+## MLU compatibility hooks
+
+MLU retains backend-owned hooks GR-PATCH-024 through GR-PATCH-028. Its native
+configuration parser sees only vendor keys while the original GR snapshot and
+`vllm_gr_limits` mapping are restored after validation, including on failure.
+The picklable EngineCore entry loads vendor replacements before validating the
+shared EngineCore patch plan plus the selected MLU scheduler patch. Admission
+filters the vendor waiting, KV-holding and deferred queues for the active owner.
+
+`MLUGRWorker` installs NumPy staging and uses the vendor runner factory to create
+`MLUGRModelRunner`. GR-PATCH-023's native Worker/Runner mutation is retired.
+The concrete GR runner owns model attention, stage execution, sampling and
+retirement. Pending sampling blocks model reload; shutdown releases resources.
+
+Only `MLUGRPlatform.prepare_gr_engine()` installs the vLLM 0.33 selector adapter.
+It preserves the native `_run_kv_cache_dtype` cache key and delegates GR CUSTOM
+selection to the shared platform bridge. CUDA and Ascend keep that bridge
+unchanged. The shared prefix hasher accepts the newer optional lookahead
+argument while retaining the original signature behavior on older runtimes.

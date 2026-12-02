@@ -31,6 +31,7 @@ def beam_search_dispatch(
     session_id: str | None = None,
     *,
     trie_ids: list[int] | tuple[int, ...] | None = None,
+    priority: int | None = None,
 ) -> AsyncGenerator[RequestOutput, None]:
     """Route upstream OpenAI Beam calls exclusively to GR V1.
 
@@ -48,6 +49,13 @@ def beam_search_dispatch(
 
     require_beam_config(getattr(self.engine_client, "vllm_config", None))
     trie_kwargs = {} if trie_ids is None else {"trie_ids": trie_ids}
+    if priority is not None:
+        from vllm.platforms import current_platform
+
+        if current_platform.device_type != "mlu":
+            raise TypeError("Explicit Beam request priority is only supported by the MLU adapter")
+        # Native MLU vLLM 0.33 forwards priority even when it is zero.
+        trie_kwargs["priority"] = priority
     return beam_search(
         self,
         prompt=prompt,

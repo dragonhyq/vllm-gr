@@ -145,3 +145,18 @@ Install the vendor's native vLLM platform and GR platform package in each engine
 and worker environment. GR's packaging continues to support its existing CUDA
 and NPU targets; this design does not add an `external` packaging target.
 See [runtime patches](runtime_patches.md) for the remaining compatibility hooks.
+
+## MLU integration
+
+`MLUGRPlatform` inherits `GRPlatform` and the vendor `MLUPlatform`. Its built-in
+probe matches the native MLU class without replacing it. The integration pins
+the MLU vLLM 0.33 runtime and selects `MLUGRWorker`, whose `_make_model_runner()`
+override returns `MLUGRModelRunner` during native device initialization. Vendor
+device, distributed and workspace initialization remain in the native worker.
+
+The platform rejects unsupported constraint tables, xllm decode and SID-stage
+vocabulary configuration, requires V2, and publishes unconstrained Beam limits.
+Execution remains eager with constant Beam width. The MLU runner binds the MLU
+attention implementation at model load and participates in shared readiness
+checks. See the [MLU isolation rule](../mlu_isolation.md) and
+[runtime patch inventory](../runtime_patch_inventory.md) for compatibility hooks.

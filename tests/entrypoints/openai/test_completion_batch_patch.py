@@ -88,6 +88,11 @@ class _BatchSelf:
 
     _get_session_id = staticmethod(OpenAIServingCompletion._get_session_id)
 
+    def _get_priority(self, request: Any, raw_request: Any) -> int:
+        # Native MLU vLLM 0.33 supplies this method to the batched route.
+        del raw_request
+        return int(getattr(request, "priority", 0))
+
     async def _get_trace_headers(self, headers: Any) -> None:
         del headers
 
