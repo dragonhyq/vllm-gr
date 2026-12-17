@@ -168,6 +168,8 @@ class MLUAttentionImpl(AttentionImpl[MLUAttentionMetadata]):
         if not attn_metadata.seq_lens:
             return output
 
+        # TODO(mlu): value from qkv.split() is strided, so .contiguous() may
+        # incur a device copy; check if TMO accepts strided V directly later.
         q = query.contiguous()
         k = key.contiguous()
         v = value.contiguous()
