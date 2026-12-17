@@ -7,8 +7,8 @@ import pytest
 
 pytest_plugins = ("tests.level_plugin",)
 
-# The independent NPU suite has its own runtime, fixtures and pytest entry.
-collect_ignore = ["ascend"]
+# The independent NPU and MLU native suites have their own runtime, fixtures and pytest entries.
+collect_ignore = ["ascend", "mlu_native"]
 
 
 # The former vendor-dependent implementation and its tests intentionally
@@ -90,7 +90,7 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 # selected with `-m` by the runner.
 _SLOW_MARKERS = ("slow", "slow_test")
 # Every test declares where it runs; see docs/contributing/ci/test_levels.md#platform-markers.
-_TIER_MARKERS = ("cpu_test", "gpu_test", "npu_test")
+_TIER_MARKERS = ("cpu_test", "gpu_test", "npu_test", "mlu_test")
 
 
 def _require_tier_markers(items: list[pytest.Item]) -> None:
@@ -106,7 +106,7 @@ def _require_tier_markers(items: list[pytest.Item]) -> None:
     )
     if missing:
         raise pytest.UsageError(
-            "Test modules without a tier marker (cpu_test, gpu_test or npu_test); "
+            "Test modules without a tier marker (cpu_test, gpu_test, npu_test or mlu_test); "
             "see docs/contributing/ci/test_levels.md#platform-markers:\n  " + "\n  ".join(missing)
         )
 

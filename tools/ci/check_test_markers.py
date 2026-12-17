@@ -15,7 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 LEVELS = {"l1", "l2", "l3", "l4", "l5"}
-DEVICES = {"cpu_test", "gpu_test", "npu_test"}
+DEVICES = {"cpu_test", "gpu_test", "npu_test", "mlu_test"}
 
 
 def qualified_name(node, references):
@@ -394,7 +394,7 @@ def check_file(path, inventory, root=ROOT):
                     ):
                         errors.append(f"{key}: explicit level conflicts with inventory")
                     if not declared & DEVICES and not default_gpu and not uncertain & DEVICES:
-                        errors.append(f"{key}: missing cpu_test/gpu_test/npu_test marker")
+                        errors.append(f"{key}: missing cpu_test/gpu_test/npu_test/mlu_test marker")
 
     visit(tree.body, scope_cases(tree.body, {EMPTY_CASE}), [])
     return sorted(set(errors))

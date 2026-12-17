@@ -87,6 +87,7 @@ vllm_gr = "vllm_gr.plugin:register"
 
 [project.entry-points."vllm.platform_plugins"]
 vllm_gr_ascend = "vllm_gr.platforms.npu:register"
+vllm_gr_mlu = "vllm_gr.platforms.mlu.native_platform:register"
 
 [project.scripts]
 vllm-gr-sidecar = "vllm_gr.sidecar.__main__:main"
@@ -120,6 +121,7 @@ markers = [
     "cpu_test: mark test as CPU-only test",
     "gpu_test: mark test as requiring a CUDA device",
     "npu_test: mark test as requiring an Ascend NPU runtime",
+    "mlu_test: mark test as requiring a Cambricon MLU runtime",
     "model_test: mark test as requiring model weights",
     "cuda_ready: include a startup smoke test in the CUDA Ready system step",
     "cuda_merge: include an integration test in the CUDA Merge kernels step",
