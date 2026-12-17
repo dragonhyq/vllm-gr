@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import gc
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
@@ -21,7 +21,11 @@ if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 
-    from .attention import MLUAttentionMetadata
+    from vllm_gr.constraints.backend import ConstraintBackend
+    from vllm_gr.constraints.versioned_table import VersionedConstraintTable
+
+    from .attention import BeamDecodeMetadata, MLUAttentionMetadata
+    from .beam_runner import MLUBeamExecution
 
 
 LogitsProjection = Callable[[torch.Tensor], torch.Tensor]
@@ -46,8 +50,15 @@ class MLUModelRunner:
         self.model_memory_usage = 0
         self.kv_cache: PagedKVCache | None = None
         self.requests: dict[str, RequestState] = {}
+        self.beam_execution: MLUBeamExecution | None = None
+        self.constraint_backend: ConstraintBackend | VersionedConstraintTable | None = None
+        self.graph_manager: Any = None
         self._weights_valid = False
         self._registered_layers: dict[str, Any] = {}
+        self._gr_ready = False
+        self._gr_loaded_config: Any = None
+        self._gr_attention_layers: tuple[Any, ...] = ()
+        self._gr_pending_stage_sample: bool | Exception = False
 
     @property
     def model_config(self) -> ModelConfig:
@@ -114,7 +125,166 @@ class MLUModelRunner:
                 (name, layer) for name, layer in context.items() if name not in existing_names
             )
         self.model_memory_usage = profile.consumed_memory
+        if "vllm_gr" in (self.vllm_config.additional_config or {}):
+            from vllm_gr.config import GRAttentionBackend, GRConfig
+
+            gr = GRConfig.from_vllm_config(self.vllm_config)
+            if gr.beam_max_width is not None:
+                self._initialize_gr()
+            elif gr.attention_backend is GRAttentionBackend.CUSTOM:
+                from vllm_gr.v1.worker.runner import initialize_gr_attention
+
+                initialize_gr_attention(self)
         self._weights_valid = True
+
+    def _initialize_gr(self) -> None:
+        from vllm_gr.config import GRConfig
+        from vllm_gr.config.models import runtime_constraint_table
+        from vllm_gr.constraints.loader import load_constraint_backend
+        from vllm_gr.v1.worker.hot_update import versioned_constraint_table
+        from vllm_gr.v1.worker.runner import initialize_gr_attention
+
+        from .beam_runner import (
+            MLUBeamExecution,
+            beam_capacity,
+            prepare_constraint_backend,
+        )
+        from .gr_platform import resolve_options
+
+        gr = GRConfig.from_vllm_config(self.vllm_config)
+        assert gr.beam_max_width is not None
+        options = resolve_options(self.vllm_config, model=self.get_model())
+        model = self.vllm_config.model_config
+        _, rows = beam_capacity(gr, self.vllm_config.scheduler_config)
+        table = runtime_constraint_table(gr)
+        if table is not None and table.enabled:
+            self.constraint_backend = load_constraint_backend(
+                table,
+                device=self.device,
+                vocab_size=model.get_vocab_size(),
+                dtype=model.dtype,
+                max_rows=rows,
+            )
+            self.constraint_backend = versioned_constraint_table(
+                self,
+                self.constraint_backend,
+                prepare_backend=lambda runner, backend: prepare_constraint_backend(
+                    runner, backend, stage_lm_head=bool(options.get("stage_lm_head"))
+                ),
+            )
+        tokenizer = None
+        if gr.beam_sid_stage_vocab:
+            from vllm.tokenizers import get_tokenizer
+
+            tokenizer = get_tokenizer(
+                model.tokenizer,
+                tokenizer_mode=model.tokenizer_mode,
+                trust_remote_code=model.trust_remote_code,
+                revision=model.tokenizer_revision,
+            )
+        self.beam_execution = MLUBeamExecution(
+            self, gr, options, self.constraint_backend, tokenizer
+        )
+        initialize_gr_attention(self)
+
+    @torch.inference_mode()
+    def reload_weights(
+        self,
+        weights_iterator: Iterable[tuple[str, torch.Tensor]] | None = None,
+        weights_path: str | None = None,
+        is_checkpoint_format: bool = True,
+    ) -> None:
+        """Reload drained model weights and all derived stage projections."""
+        from vllm.model_executor.model_loader.reload.inplace import reload_weights
+
+        if not self._weights_valid:
+            raise RuntimeError("Model weights are invalid; a complete model load is required")
+        if self.beam_execution is not None:
+            self.beam_execution.assert_drained()
+        self._weights_valid = False
+        reload_weights(
+            self.vllm_config, self.model, weights_iterator, weights_path, is_checkpoint_format
+        )
+        if self.beam_execution is not None:
+            self.beam_execution.refresh_projection_weights()
+        self.synchronize()
+        self.requests.clear()
+        self._weights_valid = True
+
+    def execute_model(self, scheduler_output, intermediate_tensors=None):
+        if not self._weights_valid:
+            raise RuntimeError("Model weights are invalid; a complete model load is required")
+        from vllm_gr.v1.beam.dispatch import GR_RETIRE_OUTPUT_ATTR, GR_STAGE_OUTPUT_ATTR
+
+        if self.beam_execution is None:
+            raise NotImplementedError("MLU GR does not implement ordinary LLM sampling")
+        from vllm_gr.v1.worker.runner import require_gr_runner
+
+        require_gr_runner(self)
+        if getattr(scheduler_output, GR_RETIRE_OUTPUT_ATTR, None) is not None:
+            return self.retire_gr_stage(scheduler_output)
+        if getattr(scheduler_output, GR_STAGE_OUTPUT_ATTR, None):
+            if self._gr_pending_stage_sample is not False:
+                raise RuntimeError("GR sampling must consume the preceding stage")
+            try:
+                result = self.execute_gr_stage(scheduler_output)
+            except Exception as error:
+                self._gr_pending_stage_sample = error
+                raise
+            if result is None:
+                self._gr_pending_stage_sample = True
+            return result
+        if scheduler_output.total_num_scheduled_tokens:
+            raise NotImplementedError("MLU GR does not execute ordinary LLM requests")
+        from vllm.v1.outputs import ModelRunnerOutput
+
+        self.beam_execution.cancel_finished(scheduler_output.finished_req_ids)
+        return ModelRunnerOutput(req_ids=[])
+
+    def execute_gr_stage(self, scheduler_output, *_args, **_kwargs):
+        assert self.beam_execution is not None
+        return self.beam_execution.execute(scheduler_output)
+
+    def retire_gr_stage(self, frame):
+        from .beam_runner import _retire_bound
+
+        return _retire_bound(self, frame)
+
+    def cancel_finished_gr(self, finished):
+        assert self.beam_execution is not None
+        self.beam_execution.cancel_finished(finished)
+
+    def sample_gr_stage(self, grammar_output=None):
+        if grammar_output is not None:
+            raise NotImplementedError("MLU GR does not support structured outputs")
+        assert self.beam_execution is not None
+        return self.beam_execution.sample()
+
+    def sample_tokens(self, grammar_output=None):
+        pending = self._gr_pending_stage_sample
+        if pending is False:
+            raise RuntimeError("No pending GR sampling stage")
+        self._gr_pending_stage_sample = False
+        if isinstance(pending, Exception):
+            raise pending
+        return self.sample_gr_stage(grammar_output)
+
+    def graph_status(self) -> dict[str, Any]:
+        if self.graph_manager is None:
+            return {"mode": "eager"}
+        return self.graph_manager.status()
+
+    def gr_graph_status(self) -> dict[str, Any]:
+        status = self.graph_status()
+        shapes = status.get("decode_shapes", [])
+        return {
+            "full_dispatches": 0,
+            "fallbacks": 0,
+            **status,
+            "captured": shapes,
+            "captured_shapes": shapes,
+            "fallback": {},
+        }
 
     def get_model(self) -> Module:
         if self.model is None:
@@ -169,7 +339,7 @@ class MLUModelRunner:
         self,
         input_ids: torch.Tensor,
         position_ids: torch.Tensor,
-        metadata: MLUAttentionMetadata,
+        metadata: MLUAttentionMetadata | BeamDecodeMetadata,
     ) -> torch.Tensor:
         from vllm.config import CUDAGraphMode, set_current_vllm_config
         from vllm.forward_context import set_forward_context
@@ -202,7 +372,7 @@ class MLUModelRunner:
         token_ids: tuple[int, ...] | torch.Tensor,
         positions: tuple[int, ...] | torch.Tensor,
         logits_indices: tuple[int, ...],
-        metadata: MLUAttentionMetadata,
+        metadata: MLUAttentionMetadata | BeamDecodeMetadata,
         *,
         logits_projection: LogitsProjection | None = None,
     ) -> torch.Tensor:
@@ -343,6 +513,7 @@ class MLUModelRunner:
 
     def shutdown(self) -> None:
         self._weights_valid = False
+        self._gr_ready = False
         with ExitStack() as cleanup:
             cleanup.callback(setattr, self, "model", None)
             cleanup.callback(self.requests.clear)
@@ -353,3 +524,15 @@ class MLUModelRunner:
                 for name in self.kv_cache.caches:
                     if (layer := self._registered_layers.get(name, context.get(name))) is not None:
                         cleanup.callback(layer.bind_kv_cache, torch.empty(0))
+            if self.graph_manager is not None:
+                cleanup.callback(setattr, self, "graph_manager", None)
+                cleanup.callback(self.graph_manager.close)
+            if self.constraint_backend is not None:
+                cleanup.callback(setattr, self, "constraint_backend", None)
+                cleanup.callback(self.constraint_backend.close)
+            if self.beam_execution is not None:
+                from vllm_gr.v1.worker.runner import close_gr_attention
+
+                cleanup.callback(close_gr_attention, self)
+                cleanup.callback(setattr, self, "beam_execution", None)
+                cleanup.callback(self.beam_execution.close)
