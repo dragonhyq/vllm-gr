@@ -57,7 +57,7 @@ class MLUPlatform(Platform):
     device_name = "mlu"
     device_type = "mlu"
     dispatch_key = "MLU"
-    device_control_env_var = "MLU_VISIBLE_DEVICES"
+    device_control_env_var = "CN_VISIBLE_DEVICES"
     dist_backend = "cncl"
     simple_compile_backend = "eager"
 

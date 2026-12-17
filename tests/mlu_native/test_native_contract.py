@@ -92,7 +92,7 @@ def test_mlu_platform_metadata_and_attention_resolution() -> None:
     assert MLUPlatform.device_name == "mlu"
     assert MLUPlatform.dispatch_key == "MLU"
     assert MLUPlatform.dist_backend == "cncl"
-    assert MLUPlatform.device_control_env_var == "MLU_VISIBLE_DEVICES"
+    assert MLUPlatform.device_control_env_var == "CN_VISIBLE_DEVICES"
 
     selector_cfg = SimpleNamespace(
         use_mla=False,
