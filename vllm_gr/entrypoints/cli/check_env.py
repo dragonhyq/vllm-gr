@@ -16,10 +16,16 @@ class CheckEnvSubcommand(CLISubcommand):
 
     @staticmethod
     def cmd(args: argparse.Namespace) -> None:
-        from vllm_gr.platforms import get_current_gr_platform, npu_platform_plugin
+        from vllm_gr.platforms import (
+            get_current_gr_platform,
+            mlu_platform_plugin,
+            npu_platform_plugin,
+        )
 
         if args.npu and npu_platform_plugin() is None:
             raise RuntimeError("--npu requires the native Ascend platform")
+        if getattr(args, "mlu", False) and mlu_platform_plugin() is None:
+            raise RuntimeError("--mlu requires the native MLU platform")
         report = get_current_gr_platform().check_cli_environment()
 
         print("vLLM-GR environment check passed")
@@ -36,12 +42,20 @@ class CheckEnvSubcommand(CLISubcommand):
             description=(
                 "Validate the installed vLLM-GR runtime and the selected accelerator backend."
             ),
-            usage="%(prog)s --gr [--npu]",
+            usage="%(prog)s --gr [--npu | --mlu]",
         )
         parser.add_argument(
             "--npu",
             action="store_true",
             help="Require the Ascend NPU platform even when auto-detection selects another device.",
+        )
+        parser.add_argument(
+            "--mlu",
+            action="store_true",
+            help=(
+                "Require the Cambricon MLU platform even when auto-detection selects "
+                "another device."
+            ),
         )
         return parser
 

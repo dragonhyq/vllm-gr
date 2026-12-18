@@ -22,7 +22,7 @@ from setuptools_scm import get_version
 
 logger = logging.getLogger("vllm_gr.setup")
 
-_VALID_DEVICES = frozenset(("cuda", "npu", "cpu", "musa"))
+_VALID_DEVICES = frozenset(("cuda", "npu", "cpu", "musa", "mlu"))
 VLLM_GR_BASE_VERSION = "0.34.0"
 ROOT_DIR = Path(__file__).resolve().parent
 _SCM_OVERRIDE = "SETUPTOOLS_SCM_PRETEND_VERSION_FOR_VLLM_GR"
@@ -99,6 +99,15 @@ def detect_target_device() -> str:
             except Exception:
                 pass
 
+        if hasattr(torch, "mlu"):
+            try:
+                if torch.mlu.is_available():
+                    logger.info("Detected MLU backend from torch")
+                    _cached_device = "mlu"
+                    return _cached_device
+            except Exception:
+                pass
+
         logger.info("No GPU/NPU backend detected in torch, defaulting to CPU")
         _cached_device = "cpu"
         return _cached_device
@@ -146,7 +155,7 @@ def get_vllm_gr_version() -> str:
 
         if device == "cuda":
             pass
-        elif device in ("npu", "cpu", "musa"):
+        elif device in ("npu", "cpu", "musa", "mlu"):
             sep = "+" if "+" not in version else "."
             version += f"{sep}{device}"
         else:

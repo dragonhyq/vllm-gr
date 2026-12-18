@@ -42,6 +42,20 @@ class EagerStepOutput:
     logits: torch.Tensor | None
 
 
+WeightStorageSignature = tuple[
+    tuple[str, int, torch.Size, tuple[int, ...], torch.dtype, torch.device], ...
+]
+
+
+def _weight_storage_signature(model: Module | None) -> WeightStorageSignature | None:
+    if not isinstance(model, torch.nn.Module):
+        return None
+    return tuple(
+        (name, tensor.data_ptr(), tensor.shape, tensor.stride(), tensor.dtype, tensor.device)
+        for name, tensor in (*model.named_parameters(), *model.named_buffers())
+    )
+
+
 class MLUModelRunner:
     """Native MLU model execution; recommendation decisions remain caller-owned."""
 
@@ -187,7 +201,21 @@ class MLUModelRunner:
         self.beam_execution = MLUBeamExecution(
             self, gr, options, self.constraint_backend, tokenizer
         )
+        if not model.enforce_eager:
+            from .mlu_graph import MLUGraphManager
+
+            self.graph_manager = MLUGraphManager(self, gr, options)
         initialize_gr_attention(self)
+
+    def capture_startup_graphs(self) -> bool:
+        if self.graph_manager is None:
+            return False
+        return self.graph_manager.capture_startup()
+
+    def graph_reserved_bytes(self) -> int:
+        if self.graph_manager is None:
+            return 0
+        return self.graph_manager.reserved_bytes(self.get_kv_cache_spec())
 
     @torch.inference_mode()
     def reload_weights(
@@ -204,13 +232,32 @@ class MLUModelRunner:
         if self.beam_execution is not None:
             self.beam_execution.assert_drained()
         self._weights_valid = False
-        reload_weights(
-            self.vllm_config, self.model, weights_iterator, weights_path, is_checkpoint_format
-        )
-        if self.beam_execution is not None:
-            self.beam_execution.refresh_projection_weights()
-        self.synchronize()
-        self.requests.clear()
+        graphs = self.graph_manager
+        signature = None
+        if graphs is not None:
+            signature = _weight_storage_signature(self.model)
+            if signature is None:
+                graphs.close()
+            else:
+                self.synchronize()
+        try:
+            reload_weights(
+                self.vllm_config, self.model, weights_iterator, weights_path, is_checkpoint_format
+            )
+            if self.beam_execution is not None:
+                self.beam_execution.refresh_projection_weights()
+            self.synchronize()
+            self.requests.clear()
+            if graphs is not None and (
+                signature is None or signature != _weight_storage_signature(self.model)
+            ):
+                if signature is not None:
+                    graphs.close()
+                self.capture_startup_graphs()
+        except BaseException:
+            if graphs is not None and signature is not None:
+                graphs.close()
+            raise
         self._weights_valid = True
 
     def execute_model(
@@ -414,7 +461,13 @@ class MLUModelRunner:
             None if all_rows else torch.tensor(logits_indices, dtype=torch.long, device=self.device)
         )
         with torch.inference_mode(), set_current_vllm_config(self.vllm_config):
-            hidden = self._forward_hidden(input_ids, position_ids, metadata)
+            hidden = (
+                self.graph_manager.replay(input_ids, position_ids, metadata)
+                if self.graph_manager is not None
+                else None
+            )
+            if hidden is None:
+                hidden = self._forward_hidden(input_ids, position_ids, metadata)
             selected = hidden if indices is None else hidden.index_select(0, indices)
             logits = (
                 self.get_model().compute_logits(selected)

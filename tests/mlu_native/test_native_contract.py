@@ -29,14 +29,8 @@ def _make_fake_torch_mlu(*, available: bool = True) -> ModuleType:
     return mod
 
 
-def test_register_is_opt_in_and_isolated(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_register_auto_discovers_mlu_and_stays_isolated(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("VLLM_PLUGINS", raising=False)
-    assert register() is None
-
-    monkeypatch.setenv("VLLM_PLUGINS", "vllm_gr_ascend")
-    assert register() is None
-
-    monkeypatch.setenv("VLLM_PLUGINS", "vllm_gr_mlu")
     fake_mlu = SimpleNamespace(device_count=lambda: 1)
     with (
         patch.dict(sys.modules, {"torch_mlu": _make_fake_torch_mlu()}),
@@ -55,7 +49,7 @@ def test_register_is_opt_in_and_isolated(monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 def test_register_rejects_missing_torch_mlu(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("VLLM_PLUGINS", "vllm_gr_mlu")
+    monkeypatch.delenv("VLLM_PLUGINS", raising=False)
     with patch.dict(sys.modules, {"torch_mlu": None}):
         assert register() is None
 

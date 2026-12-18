@@ -4,8 +4,7 @@
 
 from __future__ import annotations
 
-import os
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.platforms.interface import DeviceCapability, Platform, PlatformEnum
@@ -20,9 +19,7 @@ if TYPE_CHECKING:
 
 
 def register() -> str | None:
-    """Discover an explicitly selected MLU without binding a device."""
-    if "vllm_gr_mlu" not in os.environ.get("VLLM_PLUGINS", "").split(","):
-        return None
+    """Auto-discover native MLU without initializing a device context."""
     try:
         import torch_mlu  # noqa: F401 - registers torch.mlu
     except ModuleNotFoundError as exc:
@@ -61,6 +58,10 @@ class MLUPlatform(Platform):
     device_control_env_var = "CN_VISIBLE_DEVICES"
     dist_backend = "cncl"
     simple_compile_backend = "eager"
+
+    @classmethod
+    def graph_pool_handle(cls) -> Any:
+        return torch.mlu.graph_pool_handle()
 
     @classmethod
     def opaque_attention_op(cls) -> bool:
@@ -174,9 +175,9 @@ class MLUPlatform(Platform):
             raise ValueError("MLU V2 requires complete Prefill")
         compilation = vllm_config.compilation_config
         if compilation.mode != CompilationMode.NONE:
-            raise ValueError("MLU V2 Stage 1 currently supports CompilationMode.NONE only")
+            raise ValueError("Native MLU currently supports CompilationMode.NONE only")
         if compilation.cudagraph_mode != CUDAGraphMode.NONE:
-            raise ValueError("MLU V2 Stage 1 currently supports CUDAGraphMode.NONE only")
+            raise ValueError("Native MLU currently supports CUDAGraphMode.NONE only")
 
     @classmethod
     def get_attn_backend_cls(

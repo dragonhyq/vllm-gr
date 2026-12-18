@@ -196,6 +196,7 @@ class MLUWorker(WorkerBase):
         if self._kv_budget is not None:
             return self._kv_budget
         suffix = runner.beam_execution.suffix_memory_bytes() if runner.beam_execution else 0
+        graph = runner.graph_reserved_bytes()
         if self.cache_config.kv_cache_memory_bytes is not None:
             runner.profile_run()
             gc.collect()
@@ -203,7 +204,7 @@ class MLUWorker(WorkerBase):
             self._kv_budget = int(self.cache_config.kv_cache_memory_bytes)
             return self._kv_budget
         non_kv_memory = profile_non_kv_memory(self.init_snapshot, self.device, runner.profile_run)
-        available = self.requested_memory - non_kv_memory - suffix
+        available = self.requested_memory - non_kv_memory - suffix - graph
         if available <= 0:
             raise RuntimeError("Insufficient MLU memory for KV Cache after model profiling")
         self._kv_budget = int(available)
@@ -222,6 +223,7 @@ class MLUWorker(WorkerBase):
     def compile_or_warm_up_model(self) -> CompilationTimes:
         from vllm.v1.worker.worker_base import CompilationTimes
 
+        self._require_runner().capture_startup_graphs()
         return CompilationTimes(
             language_model=self.vllm_config.compilation_config.compilation_time,
             encoder=0.0,
