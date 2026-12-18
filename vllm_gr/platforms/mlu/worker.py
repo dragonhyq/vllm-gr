@@ -6,8 +6,9 @@ from __future__ import annotations
 
 import gc
 import logging
+from collections.abc import Iterable
 from contextlib import ExitStack
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.config import set_current_vllm_config
@@ -26,6 +27,8 @@ from vllm.v1.worker.workspace import (
     is_workspace_manager_initialized,
     reset_workspace_manager,
 )
+
+from vllm_gr.v1.engine.worker_readiness import worker_backend_readiness
 
 from . import require_v2_model_runner
 from .memory import mlu_memory_snapshot, profile_non_kv_memory
@@ -48,6 +51,7 @@ logger = logging.getLogger(__name__)
 
 class MLUWorker(WorkerBase):
     device: torch.device | None
+    get_gr_worker_readiness = worker_backend_readiness
 
     def __init__(
         self,
@@ -59,8 +63,17 @@ class MLUWorker(WorkerBase):
     ) -> None:
         super().__init__(vllm_config, local_rank, rank, distributed_init_method, is_driver_worker)
         require_v2_model_runner(vllm_config)
+        if "vllm_gr" in (vllm_config.additional_config or {}):
+            from vllm_gr.config import GRAttentionBackend, GRConfig
+
+            gr = GRConfig.from_vllm_config(vllm_config)
+            if gr.beam_max_width is not None or gr.attention_backend is GRAttentionBackend.CUSTOM:
+                from vllm_gr.platforms import install_gr_platform_on_worker
+
+                install_gr_platform_on_worker(vllm_config)
         self.model_runner: MLUModelRunner | None = None
         self._resources = ExitStack()
+        self._kv_budget: int | None = None
 
     def _make_model_runner(self) -> MLUModelRunner:
         assert self.device is not None
@@ -147,6 +160,22 @@ class MLUWorker(WorkerBase):
 
             fence_attention_selection_cache()
 
+    def reload_weights(
+        self,
+        weights_iterator: Iterable[tuple[str, torch.Tensor]] | None = None,
+        weights_path: str | None = None,
+        is_checkpoint_format: bool = True,
+    ) -> None:
+        runner = self._require_runner()
+        with set_current_vllm_config(self.vllm_config):
+            runner.reload_weights(weights_iterator, weights_path, is_checkpoint_format)
+
+    def reload_trie(self, path: str, version: str) -> dict:
+        from vllm_gr.v1.worker.hot_update import reload_trie
+
+        self._require_runner()
+        return reload_trie(self, path, version)
+
     def get_model(self) -> Module:
         return self._require_runner().get_model()
 
@@ -164,16 +193,21 @@ class MLUWorker(WorkerBase):
     def determine_available_memory(self) -> int:
         runner = self._require_runner()
         assert self.device is not None
+        if self._kv_budget is not None:
+            return self._kv_budget
+        suffix = runner.beam_execution.suffix_memory_bytes() if runner.beam_execution else 0
         if self.cache_config.kv_cache_memory_bytes is not None:
             runner.profile_run()
             gc.collect()
             torch.mlu.empty_cache()
-            return self.cache_config.kv_cache_memory_bytes
+            self._kv_budget = int(self.cache_config.kv_cache_memory_bytes)
+            return self._kv_budget
         non_kv_memory = profile_non_kv_memory(self.init_snapshot, self.device, runner.profile_run)
-        available = self.requested_memory - non_kv_memory
+        available = self.requested_memory - non_kv_memory - suffix
         if available <= 0:
             raise RuntimeError("Insufficient MLU memory for KV Cache after model profiling")
-        return int(available)
+        self._kv_budget = int(available)
+        return self._kv_budget
 
     def initialize_from_config(self, config: KVCacheConfig) -> None:
         from vllm.v1.attention.backends.utils import record_kv_cache_layout
@@ -198,16 +232,20 @@ class MLUWorker(WorkerBase):
         scheduler_output: SchedulerOutput,
         intermediate_tensors: IntermediateTensors | None = None,
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
-        raise NotImplementedError("Native MLU GR Beam execution is not enabled yet")
+        return self._require_runner().execute_model(scheduler_output, intermediate_tensors)
 
     def sample_tokens(
         self,
         grammar_output: GrammarOutput | None = None,
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
-        raise NotImplementedError("Native MLU GR Beam execution is not enabled yet")
+        return self._require_runner().sample_tokens(grammar_output)
+
+    def get_gr_beam_graph_runtime_stats(self) -> dict[str, Any]:
+        return self._require_runner().gr_graph_status()
 
     def shutdown(self) -> None:
         try:
             self._resources.close()
         finally:
             self.device = None
+            self._kv_budget = None

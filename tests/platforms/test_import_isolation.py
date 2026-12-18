@@ -86,8 +86,9 @@ for module_name in (
     assert module_name not in sys.modules, module_name
 
 from vllm_gr.platforms import BUILTIN_PROBES
-assert set(BUILTIN_PROBES) == {"cuda", "rocm", "ascend", "musa"}
+assert set(BUILTIN_PROBES) == {"cuda", "rocm", "ascend", "musa", "mlu"}
 assert "torch_npu" not in sys.modules
+assert "torch_mlu" not in sys.modules
 
 from tests.helpers.native_platform import native_platform
 import vllm.platforms
@@ -364,12 +365,12 @@ import importlib.util
 
 _orig_find_spec = importlib.util.find_spec
 
-def _hide_torch_npu(name, *args, **kwargs):
-    if name == "torch_npu":
+def _hide_device_packages(name, *args, **kwargs):
+    if name in ("torch_npu", "torch_mlu"):
         return None
     return _orig_find_spec(name, *args, **kwargs)
 
-importlib.util.find_spec = _hide_torch_npu
+importlib.util.find_spec = _hide_device_packages
 
 for suffix in (
     "worker.gr_execution",
@@ -383,8 +384,13 @@ for suffix in (
 
 unexpected = [
     name for name in sys.modules
-    if name.startswith(("vllm_gr.v1.worker.cuda.", "vllm_gr.platforms.npu."))
-    or name == "torch_npu" or name.startswith("torch_npu.")
+    if name.startswith((
+        "vllm_gr.v1.worker.cuda.",
+        "vllm_gr.platforms.npu.",
+        "vllm_gr.platforms.mlu.",
+    ))
+    or name in ("torch_npu", "torch_mlu")
+    or name.startswith(("torch_npu.", "torch_mlu."))
 ]
 assert not unexpected, unexpected
 """
