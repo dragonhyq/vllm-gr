@@ -42,7 +42,12 @@ class EagerStepOutput:
     logits: torch.Tensor | None
 
 
-def _weight_storage_signature(model: Module | None):
+WeightStorageSignature = tuple[
+    tuple[str, int, torch.Size, tuple[int, ...], torch.dtype, torch.device], ...
+]
+
+
+def _weight_storage_signature(model: Module | None) -> WeightStorageSignature | None:
     if not isinstance(model, torch.nn.Module):
         return None
     return tuple(

@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.platforms.interface import DeviceCapability, Platform, PlatformEnum
@@ -60,7 +60,7 @@ class MLUPlatform(Platform):
     simple_compile_backend = "eager"
 
     @classmethod
-    def graph_pool_handle(cls):
+    def graph_pool_handle(cls) -> Any:
         return torch.mlu.graph_pool_handle()
 
     @classmethod

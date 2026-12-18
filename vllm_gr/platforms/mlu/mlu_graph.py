@@ -4,19 +4,27 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
-from .attention import BeamDecodeMetadata
+from .attention import BeamDecodeMetadata, MLUAttentionMetadata
 from .beam_runner import beam_capacity
 from .beam_state import PackedSuffixKV
 
+if TYPE_CHECKING:
+    from vllm.v1.kv_cache_interface import KVCacheSpec
+
+    from vllm_gr.config import GRConfig
+
+    from .model_runner import MLUModelRunner
+
 
 @contextmanager
-def _cleanup_on_graph_error(cleanup, *args):
+def _cleanup_on_graph_error(cleanup: Callable[..., Any], *args: Any) -> Iterator[None]:
     try:
         yield
     except BaseException as error:
@@ -44,7 +52,12 @@ class DecodeGraph:
 class MLUGraphManager:
     """Startup MLU Graph capture and runtime replay-only for GR Beam Decode."""
 
-    def __init__(self, runner, gr, options) -> None:
+    def __init__(
+        self,
+        runner: MLUModelRunner,
+        gr: GRConfig,
+        options: Mapping[str, Any],
+    ) -> None:
         self.runner = runner
         self.device = runner.device
         self.gr = gr
@@ -91,7 +104,7 @@ class MLUGraphManager:
         )
 
     @torch.inference_mode()
-    def reserved_bytes(self, specs) -> int:
+    def reserved_bytes(self, specs: Mapping[str, KVCacheSpec]) -> int:
         """Measure decode graph and suffix-bank device memory before KV allocation."""
         if not self._has_capture_shapes():
             return 0
@@ -198,7 +211,7 @@ class MLUGraphManager:
         self,
         ids: torch.Tensor,
         positions: torch.Tensor,
-        metadata,
+        metadata: BeamDecodeMetadata | MLUAttentionMetadata,
     ) -> torch.Tensor | None:
         if not isinstance(metadata, BeamDecodeMetadata):
             return None
