@@ -34,7 +34,6 @@ from vllm_gr.constraints.layout.csr3 import csr3_table_set
 from vllm_gr.constraints.readiness import readiness_cases, run_device_readiness
 from vllm_gr.constraints.table import CONSTRAINT_TABLE_TENSOR_NAMES, ConstraintTable
 
-MAX_CONSTRAINED_TOP_K = 256
 _SID_TOKEN = re.compile(r"<s_([abc])_([0-9]+)>")
 
 
@@ -434,7 +433,7 @@ class MLUConstraintBackend:
         max_rows: int,
         dtype: torch.dtype = torch.float32,
     ) -> None:
-        if not 1 <= max_top_k <= MAX_CONSTRAINED_TOP_K or max_rows < 1:
+        if max_top_k < 1 or max_rows < 1:
             raise ValueError("unsupported MLU constraint capacity")
         device_bytes = 0
 

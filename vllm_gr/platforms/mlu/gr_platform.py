@@ -162,8 +162,8 @@ class MLUGRPlatform(GRPlatform, MLUPlatform):
     def validate_constraint_backend(self, *, device, dtype, max_rows, max_top_k):
         if device.type not in ("mlu", "cpu") or dtype not in (torch.float16, torch.bfloat16):
             raise ValueError("MLU constraints require MLU FP16/BF16")
-        if not 1 <= max_top_k <= 256:
-            raise ValueError("MLU Constraint Top-K supports at most 256 candidates")
+        if max_top_k < 1 or max_rows < 1:
+            raise ValueError("MLU Constraint Top-K requires positive max_top_k and max_rows")
 
     def create_constraint_backend(self, table, *, device, dtype, max_rows, max_top_k):
         from .candidates import MLUConstraintBackend
