@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
 import torch
@@ -122,16 +123,16 @@ class PackedSuffixKV:
 
     def __init__(
         self,
-        layers,
+        layers: Iterable[str],
         batch_size: int,
         beam_width: int,
         kv_heads: int,
         steps: int,
         head_size: int,
         *,
-        device,
-        dtype,
-    ):
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> None:
         layers = tuple(layers)
         self.storage = torch.zeros(
             (2, len(layers), batch_size, beam_width, kv_heads, steps, head_size),
@@ -150,7 +151,14 @@ class PackedSuffixKV:
         )
 
     @classmethod
-    def from_cache(cls, caches, batch_size: int, beam_width: int, steps: int, device):
+    def from_cache(
+        cls,
+        caches: Mapping[str, torch.Tensor],
+        batch_size: int,
+        beam_width: int,
+        steps: int,
+        device: torch.device,
+    ) -> PackedSuffixKV:
         # PagedKVCache uses LBHNC: [2, num_blocks, num_kv_heads, block_size, head_size].
         tensor = next(iter(caches.values()))
         return cls(

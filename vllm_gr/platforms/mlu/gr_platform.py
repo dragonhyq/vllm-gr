@@ -7,6 +7,7 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping
 from dataclasses import replace
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -21,10 +22,20 @@ from .admission import candidate_capacity, validate_unconstrained_steps
 from .native_platform import MLUPlatform
 from .runtime import check_runtime, install_mlu_triton_compat
 
+if TYPE_CHECKING:
+    from torch.nn import Module
+    from vllm.config import VllmConfig
+
+    from vllm_gr.constraints.table import ConstraintTable
+    from vllm_gr.v1.beam.admission import BeamLimits
+    from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest
+
+    from .candidates import MLUConstraintBackend
+
 OPTIONS_KEY = "mlu_gr"
 
 
-def resolve_options(config, *, model=None):
+def resolve_options(config: VllmConfig, *, model: Module | None = None) -> dict[str, Any]:
     """Resolve MLU-only options from native additional_config."""
     gr = GRConfig.from_vllm_config(config)
     options = (config.additional_config or {}).get(OPTIONS_KEY, {})
@@ -84,11 +95,11 @@ class MLUGRPlatform(GRPlatform, MLUPlatform):
     def get_gr_worker_cls(self) -> str:
         return "vllm_gr.platforms.mlu.worker.MLUWorker"
 
-    def check_and_update_gr_config(self, config) -> None:
+    def check_and_update_gr_config(self, config: VllmConfig) -> None:
         require_v2_model_runner(config)
         resolve_options(config)
 
-    def validate_gr_request(self, config, request) -> None:
+    def validate_gr_request(self, config: VllmConfig, request: BeamBatchRequest | None) -> None:
         if request is None:
             return
         params = request.beam_params
@@ -132,7 +143,7 @@ class MLUGRPlatform(GRPlatform, MLUPlatform):
                 f"constraint_table.max_top_k={table.max_top_k}"
             )
 
-    def get_beam_limits(self, config):
+    def get_beam_limits(self, config: VllmConfig) -> BeamLimits:
         heads, size = self.beam_kv_geometry(config)
         return replace(
             super().get_beam_limits(config),
@@ -143,7 +154,7 @@ class MLUGRPlatform(GRPlatform, MLUPlatform):
             head_size=size,
         )
 
-    def check_environment(self):
+    def check_environment(self) -> dict[str, str]:
         return check_runtime()
 
     def prepare_gr_engine(self) -> int:
@@ -155,17 +166,32 @@ class MLUGRPlatform(GRPlatform, MLUPlatform):
         self.worker_shutdown_timeout = int(value)
         return int(install_mlu_triton_compat())
 
-    def beam_kv_geometry(self, config):
+    def beam_kv_geometry(self, config: VllmConfig) -> tuple[int, int]:
         hf = config.model_config.hf_config
         return hf.num_key_value_heads, hf.head_dim
 
-    def validate_constraint_backend(self, *, device, dtype, max_rows, max_top_k):
+    def validate_constraint_backend(
+        self,
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+        max_rows: int,
+        max_top_k: int,
+    ) -> None:
         if device.type not in ("mlu", "cpu") or dtype not in (torch.float16, torch.bfloat16):
             raise ValueError("MLU constraints require MLU FP16/BF16")
         if max_top_k < 1 or max_rows < 1:
             raise ValueError("MLU Constraint Top-K requires positive max_top_k and max_rows")
 
-    def create_constraint_backend(self, table, *, device, dtype, max_rows, max_top_k):
+    def create_constraint_backend(
+        self,
+        table: ConstraintTable,
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+        max_rows: int,
+        max_top_k: int,
+    ) -> MLUConstraintBackend:
         from .candidates import MLUConstraintBackend
 
         self.validate_constraint_backend(
@@ -179,7 +205,7 @@ class MLUGRPlatform(GRPlatform, MLUPlatform):
             max_top_k=max_top_k,
         )
 
-    def release_accelerator_memory(self):
+    def release_accelerator_memory(self) -> None:
         if torch.mlu.is_initialized():
             torch.mlu.synchronize()
             torch.mlu.empty_cache()

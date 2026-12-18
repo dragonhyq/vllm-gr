@@ -18,8 +18,10 @@ from .kv_cache import PagedKVCache
 if TYPE_CHECKING:
     from torch.nn import Module
     from vllm.config import ModelConfig, VllmConfig
-    from vllm.v1.core.sched.output import SchedulerOutput
+    from vllm.sequence import IntermediateTensors
+    from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+    from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 
     from vllm_gr.constraints.backend import ConstraintBackend
     from vllm_gr.constraints.versioned_table import VersionedConstraintTable
@@ -211,7 +213,11 @@ class MLUModelRunner:
         self.requests.clear()
         self._weights_valid = True
 
-    def execute_model(self, scheduler_output, intermediate_tensors=None):
+    def execute_model(
+        self,
+        scheduler_output: SchedulerOutput,
+        intermediate_tensors: IntermediateTensors | None = None,
+    ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
         if not self._weights_valid:
             raise RuntimeError("Model weights are invalid; a complete model load is required")
         from vllm_gr.v1.beam.dispatch import GR_RETIRE_OUTPUT_ATTR, GR_STAGE_OUTPUT_ATTR
@@ -241,26 +247,37 @@ class MLUModelRunner:
         self.beam_execution.cancel_finished(scheduler_output.finished_req_ids)
         return ModelRunnerOutput(req_ids=[])
 
-    def execute_gr_stage(self, scheduler_output, *_args, **_kwargs):
+    def execute_gr_stage(
+        self,
+        scheduler_output: SchedulerOutput,
+        *_args: Any,
+        **_kwargs: Any,
+    ) -> None:
         assert self.beam_execution is not None
         return self.beam_execution.execute(scheduler_output)
 
-    def retire_gr_stage(self, frame):
+    def retire_gr_stage(self, frame: SchedulerOutput) -> ModelRunnerOutput:
         from .beam_runner import _retire_bound
 
         return _retire_bound(self, frame)
 
-    def cancel_finished_gr(self, finished):
+    def cancel_finished_gr(self, finished: Iterable[str]) -> None:
         assert self.beam_execution is not None
         self.beam_execution.cancel_finished(finished)
 
-    def sample_gr_stage(self, grammar_output=None):
+    def sample_gr_stage(
+        self,
+        grammar_output: GrammarOutput | None = None,
+    ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
         if grammar_output is not None:
             raise NotImplementedError("MLU GR does not support structured outputs")
         assert self.beam_execution is not None
         return self.beam_execution.sample()
 
-    def sample_tokens(self, grammar_output=None):
+    def sample_tokens(
+        self,
+        grammar_output: GrammarOutput | None = None,
+    ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
         pending = self._gr_pending_stage_sample
         if pending is False:
             raise RuntimeError("No pending GR sampling stage")

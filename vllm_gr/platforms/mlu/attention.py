@@ -164,7 +164,7 @@ class MLUAttentionImpl(AttentionImpl[MLUAttentionMetadata]):
 
     def _forward_beam_decode(
         self,
-        layer,
+        layer: AttentionLayer,
         q: torch.Tensor,
         k: torch.Tensor,
         v: torch.Tensor,

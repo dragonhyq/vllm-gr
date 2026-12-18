@@ -4,10 +4,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable, Mapping
 from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
 
 import torch
-from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 
 from vllm_gr.constraints.backend import ConstraintMetadata
 from vllm_gr.v1.beam.admission import beam_execution_batch_limit
@@ -20,8 +22,11 @@ from vllm_gr.v1.beam.dispatch import (
     GR_RETIRE_OUTPUT_ATTR,
     GR_RETIRE_RESULT_ATTR,
     GR_STAGE_OUTPUT_ATTR,
+    GRDispatchSession,
+    GRRetireMetadata,
     GRRetireResult,
     GRStageKind,
+    GRStageMetadata,
     validate_dispatch_session,
     validate_dispatch_step,
 )
@@ -30,16 +35,27 @@ from vllm_gr.v1.worker.model_runner_contracts import UserKVGraphReplayRejected
 
 from .async_output import MLUAsyncBeamOutput, attach_stage_receipt
 from .attention import BeamDecodeMetadata
-from .beam_state import PackedSuffixKV, advance_beams
+from .beam_state import BeamState, PackedSuffixKV, advance_beams
 from .candidates import (
+    MLUConstraintBackend,
     StageProjection,
+    StageVocabulary,
     build_sid_stage_vocab,
     select_sid_stage_candidates,
     select_unconstrained_candidates,
 )
 
+if TYPE_CHECKING:
+    from vllm.config import SchedulerConfig
+    from vllm.v1.core.sched.output import SchedulerOutput
 
-def beam_capacity(gr, scheduler) -> tuple[int, int]:
+    from vllm_gr.config import GRConfig
+    from vllm_gr.constraints.versioned_table import VersionedConstraintTable
+
+    from .model_runner import MLUModelRunner
+
+
+def beam_capacity(gr: GRConfig, scheduler: SchedulerConfig) -> tuple[int, int]:
     """Size logical Beam state separately from the physical Decode input rows."""
     budget = scheduler.max_num_batched_tokens
     limit = min(beam_execution_batch_limit(scheduler), budget)
@@ -50,15 +66,21 @@ def beam_capacity(gr, scheduler) -> tuple[int, int]:
     return batch, min(batch * gr.beam_max_width, budget)
 
 
-def prepare_constraint_backend(runner, backend, *, stage_lm_head: bool) -> None:
+def prepare_constraint_backend(
+    runner: MLUModelRunner,
+    backend: MLUConstraintBackend,
+    *,
+    stage_lm_head: bool,
+) -> None:
     """Prepare compact data and projection only for the selected plan."""
     backend.prepare_stage_vocab(stage_lm_head)
     if stage_lm_head and backend.stage_vocab is not None:
         backend.refresh_stage_projection(runner.get_model())
 
 
-def _retire_bound(runner, frame):
+def _retire_bound(runner: MLUModelRunner, frame: SchedulerOutput) -> ModelRunnerOutput:
     execution = runner.beam_execution
+    assert execution is not None
     metadata = getattr(frame, GR_RETIRE_OUTPUT_ATTR)
     owns_active = (
         execution.session is not None
@@ -71,15 +93,16 @@ def _retire_bound(runner, frame):
     return result
 
 
-def _logical_output(ids=(), *, rejected=False):
+def _logical_output(ids: Iterable[str] = (), *, rejected: bool = False) -> ModelRunnerOutput:
+    req_ids = list(ids)
     output = ModelRunnerOutput(
-        req_ids=list(ids), sampled_token_ids=[[] if rejected else [0] for _ in ids]
+        req_ids=req_ids, sampled_token_ids=[[] if rejected else [0] for _ in req_ids]
     )
-    output.req_id_to_index = {rid: index for index, rid in enumerate(ids)}
+    output.req_id_to_index = {rid: index for index, rid in enumerate(req_ids)}
     return output
 
 
-def _validation_frame(frame):
+def _validation_frame(frame: SchedulerOutput) -> SimpleNamespace:
     """View the 0.34 native schedule through GR's shared stage validator."""
     cached = frame.scheduled_cached_reqs
     return SimpleNamespace(
@@ -96,13 +119,20 @@ def _validation_frame(frame):
 
 
 class MLUBeamExecution:
-    def __init__(self, runner, gr_config, options, constraint_backend=None, tokenizer=None):
+    def __init__(
+        self,
+        runner: MLUModelRunner,
+        gr_config: GRConfig,
+        options: Mapping[str, Any],
+        constraint_backend: MLUConstraintBackend | VersionedConstraintTable | None = None,
+        tokenizer: Any = None,
+    ) -> None:
         self.runner = runner
         self.gr_config = gr_config
         self.constraint_backend = constraint_backend
         self.stage_lm_head = bool(options.get("stage_lm_head"))
-        self.sid_vocab = None
-        self.projection = None
+        self.sid_vocab: StageVocabulary | None = None
+        self.projection: StageProjection | None = None
         if gr_config.beam_sid_stage_vocab:
             if tokenizer is None:
                 raise ValueError("SID stage vocabulary requires the model tokenizer")
@@ -121,33 +151,35 @@ class MLUBeamExecution:
                 raise ValueError("Stage LM Head needs an available stage vocabulary")
             self.projection = StageProjection.from_model(runner.get_model(), self.sid_vocab)
 
-        self.session = None
-        self.owner_generation = None
-        self.previous = None
-        self.pending = None
-        self.beams = None
-        self.suffix = None
-        self._suffix_scratch = None
-        self._temperatures = None
-        self._prefix_lens = None
-        self._prefix_cu_kv = None
+        self.session: GRDispatchSession | None = None
+        self.owner_generation: int | None = None
+        self.previous: GRStageMetadata | None = None
+        self.pending: tuple[GRStageMetadata, BeamBatchExecutionView, torch.Tensor | None] | None = (
+            None
+        )
+        self.beams: BeamState | None = None
+        self.suffix: PackedSuffixKV | None = None
+        self._suffix_scratch: torch.Tensor | None = None
+        self._temperatures: torch.Tensor | None = None
+        self._prefix_lens: torch.Tensor | None = None
+        self._prefix_cu_kv: torch.Tensor | None = None
         self._max_prefix_len = 0
         self._decode_positions: tuple[torch.Tensor, ...] = ()
-        self._prompt_block_rows = ()
-        self._decode_block_table = None
+        self._prompt_block_rows: tuple[tuple[int, ...], ...] = ()
+        self._decode_block_table: torch.Tensor | None = None
         self.trie_ids: tuple[int, ...] = ()
         self.request_ids: tuple[str, ...] = ()
-        self.last_retirement = None
+        self.last_retirement: GRRetireMetadata | None = None
         self._failed = False
-        self._active_version = None
-        self._active_backend = None
-        self._terminal_pending = None
-        self._terminal_copy_stream = None
-        self._terminal_host_buffer = None
-        self._terminal_source = None
-        self._rejected_stage = None
+        self._active_version: int | None = None
+        self._active_backend: MLUConstraintBackend | None = None
+        self._terminal_pending: MLUAsyncBeamOutput | None = None
+        self._terminal_copy_stream: Any = None
+        self._terminal_host_buffer: torch.Tensor | None = None
+        self._terminal_source: torch.Tensor | None = None
+        self._rejected_stage: tuple[int, BeamBatchResult] | None = None
 
-    def assert_drained(self):
+    def assert_drained(self) -> None:
         if (
             self.session is not None
             or self.pending is not None
@@ -155,7 +187,7 @@ class MLUBeamExecution:
         ):
             raise RuntimeError("Weight reload requires a drained GR session")
 
-    def refresh_projection_weights(self):
+    def refresh_projection_weights(self) -> None:
         """Rebuild derived LM-head rows for every retained table after reload."""
         from vllm_gr.constraints.versioned_table import VersionedConstraintTable
 
@@ -189,7 +221,7 @@ class MLUBeamExecution:
             * torch.empty((), dtype=model.dtype).element_size()
         )
 
-    def execute(self, frame):
+    def execute(self, frame: SchedulerOutput) -> None:
         from vllm_gr.constraints.versioned_table import VersionedConstraintTable
 
         if self._failed:
@@ -249,7 +281,9 @@ class MLUBeamExecution:
             self._failed = True
             raise
 
-    def _prepare_session_inputs(self, metadata, view):
+    def _prepare_session_inputs(
+        self, metadata: GRStageMetadata, view: BeamBatchExecutionView
+    ) -> None:
         params = metadata.beam_params
         device = self.runner.device
         self._temperatures = torch.tensor([params.temperature], dtype=torch.float32, device=device)
@@ -271,7 +305,12 @@ class MLUBeamExecution:
             tuple(p for stage in positions for p in stage), dtype=torch.long, device=device
         ).split(tuple(map(len, positions)))
 
-    def _prepare_prefix_table(self, req_ids, rows, table):
+    def _prepare_prefix_table(
+        self,
+        req_ids: tuple[str, ...],
+        rows: tuple[tuple[int, ...], ...],
+        table: torch.Tensor,
+    ) -> None:
         if req_ids == self.request_ids:
             self._prompt_block_rows = rows
             self._decode_block_table = table
@@ -282,7 +321,7 @@ class MLUBeamExecution:
                 0, torch.tensor(order, dtype=torch.long, device=table.device)
             )
 
-    def _refresh_prompt_table(self, rows):
+    def _refresh_prompt_table(self, rows: tuple[tuple[int, ...], ...]) -> torch.Tensor:
         if rows != self._prompt_block_rows:
             max_blocks = max(map(len, rows))
             self._decode_block_table = torch.tensor(
@@ -291,9 +330,10 @@ class MLUBeamExecution:
                 device=self.runner.device,
             )
             self._prompt_block_rows = rows
+        assert self._decode_block_table is not None
         return self._decode_block_table
 
-    def _projection(self, stage_index):
+    def _projection(self, stage_index: int) -> Callable[[torch.Tensor], torch.Tensor] | None:
         if not self.stage_lm_head:
             return None
         projection = (
@@ -317,7 +357,12 @@ class MLUBeamExecution:
             self.runner.kv_cache.caches, batch, width, steps, self.runner.device
         )
 
-    def _decode(self, frame, metadata, view):
+    def _decode(
+        self,
+        frame: SchedulerOutput,
+        metadata: GRStageMetadata,
+        view: BeamBatchExecutionView,
+    ) -> torch.Tensor:
         runner = self.runner
         cache = runner.kv_cache
         if self.beams is None or self.beams.width != view.input_width:
@@ -368,7 +413,7 @@ class MLUBeamExecution:
         runner.requests = states
         return logits
 
-    def sample(self):
+    def sample(self) -> ModelRunnerOutput | AsyncModelRunnerOutput:
         try:
             return self._sample_stage()
         except BaseException:
@@ -377,7 +422,7 @@ class MLUBeamExecution:
                 self.pending = None
             raise
 
-    def _sample_stage(self):
+    def _sample_stage(self) -> ModelRunnerOutput | AsyncModelRunnerOutput:
         if self.pending is None:
             raise RuntimeError("GR sample has no corresponding execute stage")
         metadata, view, logits = self.pending
@@ -440,7 +485,9 @@ class MLUBeamExecution:
             self._reorder_suffix(view, parents)
         return attach_stage_receipt(output, metadata)
 
-    def _reorder_suffix(self, view, parent_indices: torch.Tensor) -> None:
+    def _reorder_suffix(
+        self, view: BeamBatchExecutionView, parent_indices: torch.Tensor
+    ) -> None:
         assert self.suffix is not None
         target = self.suffix
         if view.input_width != view.output_width:
@@ -449,7 +496,7 @@ class MLUBeamExecution:
         self.suffix.reorder_to(target, parent_indices, self._suffix_scratch)
         self.suffix = target
 
-    def _pack_terminal(self, metadata):
+    def _pack_terminal(self, metadata: GRStageMetadata) -> tuple[torch.Tensor, int]:
         options = metadata.output_options
         assert self.beams is not None
         params = metadata.beam_params
@@ -468,7 +515,7 @@ class MLUBeamExecution:
         fields.append(result.valid_mask.to(torch.int32).unsqueeze(-1))
         return torch.cat(fields, dim=-1), result.steps
 
-    def _copy_terminal(self, packed):
+    def _copy_terminal(self, packed: torch.Tensor) -> tuple[torch.Tensor, Any]:
         if packed.device.type != "mlu":
             return packed.to(device="cpu", copy=True), None
         if self._terminal_copy_stream is None:
@@ -486,7 +533,12 @@ class MLUBeamExecution:
             event.record(stream)
         return self._terminal_host_buffer, event
 
-    def _terminal(self, metadata, view, output):
+    def _terminal(
+        self,
+        metadata: GRStageMetadata,
+        view: BeamBatchExecutionView,
+        output: ModelRunnerOutput,
+    ) -> MLUAsyncBeamOutput:
         packed, steps = self._pack_terminal(metadata)
         self._terminal_source = packed
         payload, event = self._copy_terminal(packed)
@@ -497,7 +549,7 @@ class MLUBeamExecution:
         self._terminal_source = None
         return result
 
-    def _complete_terminal(self, output):
+    def _complete_terminal(self, output: MLUAsyncBeamOutput) -> None:
         if self._terminal_pending is not output:
             raise RuntimeError("GR terminal output no longer owns its session")
         try:
@@ -505,7 +557,7 @@ class MLUBeamExecution:
         finally:
             self._terminal_pending = None
 
-    def _release(self):
+    def _release(self) -> None:
         terminal = self._terminal_pending
         if terminal is not None:
             terminal.get_output()
@@ -513,7 +565,7 @@ class MLUBeamExecution:
         self.runner.synchronize()
         self._release_after_fence()
 
-    def _release_after_fence(self):
+    def _release_after_fence(self) -> None:
         self._terminal_source = None
         for rid in self.request_ids:
             self.runner.requests.pop(rid, None)
@@ -537,7 +589,7 @@ class MLUBeamExecution:
         if version is not None:
             self.constraint_backend.release(version)
 
-    def retire(self, frame):
+    def retire(self, frame: SchedulerOutput) -> ModelRunnerOutput:
         metadata = getattr(frame, GR_RETIRE_OUTPUT_ATTR)
         if frame.total_num_scheduled_tokens or getattr(frame, GR_STAGE_OUTPUT_ATTR, None):
             raise ValueError("Retirement must not contain model work")
@@ -568,13 +620,13 @@ class MLUBeamExecution:
         )
         return output
 
-    def cancel_finished(self, ids):
+    def cancel_finished(self, ids: Iterable[str]) -> None:
         if set(ids).intersection(self.request_ids):
             raise RuntimeError("Active Beam resources require a retirement frame")
         for rid in ids:
             self.runner.requests.pop(rid, None)
 
-    def close(self):
+    def close(self) -> None:
         if self.session is not None or self._terminal_pending is not None:
             self._release()
         self._terminal_host_buffer = None

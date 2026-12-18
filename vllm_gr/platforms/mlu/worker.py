@@ -8,7 +8,7 @@ import gc
 import logging
 from collections.abc import Iterable
 from contextlib import ExitStack
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.config import set_current_vllm_config
@@ -240,7 +240,7 @@ class MLUWorker(WorkerBase):
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
         return self._require_runner().sample_tokens(grammar_output)
 
-    def get_gr_beam_graph_runtime_stats(self) -> dict[str, object]:
+    def get_gr_beam_graph_runtime_stats(self) -> dict[str, Any]:
         return self._require_runner().gr_graph_status()
 
     def shutdown(self) -> None:

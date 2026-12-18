@@ -5,8 +5,10 @@
 from __future__ import annotations
 
 from threading import Lock
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
+import torch
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 
 from vllm_gr.v1.beam.batch_contracts import (
@@ -14,16 +16,25 @@ from vllm_gr.v1.beam.batch_contracts import (
     BeamBatchFailure,
     BeamBatchOutput,
     BeamBatchResult,
+    BeamOutputOptions,
     BeamOutputSequence,
     BeamRequestOutput,
     BeamSequenceColumns,
 )
-from vllm_gr.v1.beam.dispatch import GR_WORKER_RESULT_ATTR, GRWorkerResult
+from vllm_gr.v1.beam.dispatch import GR_WORKER_RESULT_ATTR, GRStageMetadata, GRWorkerResult
+
+if TYPE_CHECKING:
+    from .beam_runner import MLUBeamExecution
 
 
 def attach_stage_receipt(
-    output, metadata, terminal=None, *, resources_released=False, rejected=False
-):
+    output: ModelRunnerOutput,
+    metadata: GRStageMetadata,
+    terminal: BeamBatchResult | None = None,
+    *,
+    resources_released: bool = False,
+    rejected: bool = False,
+) -> ModelRunnerOutput:
     receipt = GRWorkerResult(
         metadata.session_id,
         metadata.dispatch_id,
@@ -39,7 +50,15 @@ def attach_stage_receipt(
     return output
 
 
-def _format_stopped_rows(tokens, parents, scores, stop_ids, prompt_len, penalty, options):
+def _format_stopped_rows(
+    tokens: np.ndarray,
+    parents: np.ndarray | None,
+    scores: np.ndarray,
+    stop_ids: set[int],
+    prompt_len: int,
+    penalty: float,
+    options: BeamOutputOptions,
+) -> tuple[BeamOutputSequence, ...]:
     ranked = []
     for index, (row, raw_score) in enumerate(zip(tokens, scores, strict=True)):
         stop = next((i for i, token in enumerate(row) if token in stop_ids), None)
@@ -63,7 +82,12 @@ def _format_stopped_rows(tokens, parents, scores, stop_ids, prompt_len, penalty,
     return tuple(outputs)
 
 
-def format_terminal(payload, metadata, request_ids, steps):
+def format_terminal(
+    payload: torch.Tensor,
+    metadata: GRStageMetadata,
+    request_ids: tuple[str, ...],
+    steps: int,
+) -> BeamBatchResult:
     """Materialize owned terminal columns/rows after the D2H event completes."""
     options = metadata.output_options
     params = metadata.beam_params
@@ -122,17 +146,27 @@ def format_terminal(payload, metadata, request_ids, steps):
 class MLUAsyncBeamOutput(AsyncModelRunnerOutput):
     """Only the native output consumer waits and publishes the final receipt."""
 
-    def __init__(self, owner, output, metadata, request_ids, steps, source, payload, event):
+    def __init__(
+        self,
+        owner: MLUBeamExecution,
+        output: ModelRunnerOutput,
+        metadata: GRStageMetadata,
+        request_ids: tuple[str, ...],
+        steps: int,
+        source: torch.Tensor,
+        payload: torch.Tensor,
+        event: Any,
+    ) -> None:
         self.owner = owner
         self.metadata = metadata
         self.request_ids = request_ids
         self.steps = steps
         self._model_output = output
-        self._source = source
-        self._payload = payload
+        self._source: torch.Tensor | None = source
+        self._payload: torch.Tensor | None = payload
         self._event = event
-        self._output = None
-        self._error = None
+        self._output: ModelRunnerOutput | None = None
+        self._error: BaseException | None = None
         self._lock = Lock()
 
     def get_kv_connector_output(self) -> None:
@@ -153,6 +187,7 @@ class MLUAsyncBeamOutput(AsyncModelRunnerOutput):
                 raise
             try:
                 try:
+                    assert self._payload is not None
                     terminal = format_terminal(
                         self._payload, self.metadata, self.request_ids, self.steps
                     )
