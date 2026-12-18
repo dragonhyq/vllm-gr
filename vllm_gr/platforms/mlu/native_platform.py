@@ -14,6 +14,7 @@ from . import require_v2_model_runner
 
 if TYPE_CHECKING:
     from vllm.config import ParallelConfig, VllmConfig
+    from vllm.config.kernel import IrOpPriorityConfig
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
     from vllm.v1.attention.selector import AttentionSelectorConfig
 
@@ -82,7 +83,7 @@ class MLUPlatform(Platform):
         register_ir_ops()
 
     @classmethod
-    def get_default_ir_op_priority(cls, vllm_config: VllmConfig):
+    def get_default_ir_op_priority(cls, vllm_config: VllmConfig) -> IrOpPriorityConfig:
         from vllm.config.kernel import IrOpPriorityConfig
 
         from .ops import register_ir_ops

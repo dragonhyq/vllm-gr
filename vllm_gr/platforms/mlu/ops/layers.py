@@ -12,7 +12,12 @@ from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
 IR_PROVIDER = "gr_mlu"
 
 
-def _supports_rms_norm(x, weight, epsilon, variance_size=None):
+def _supports_rms_norm(
+    x: torch.Tensor,
+    weight: torch.Tensor | None,
+    epsilon: float,
+    variance_size: int | None = None,
+) -> bool:
     return (
         variance_size is None
         and weight is not None
@@ -22,7 +27,13 @@ def _supports_rms_norm(x, weight, epsilon, variance_size=None):
     )
 
 
-def _supports_fused_add_rms_norm(x, x_residual, weight, epsilon, variance_size=None):
+def _supports_fused_add_rms_norm(
+    x: torch.Tensor,
+    x_residual: torch.Tensor,
+    weight: torch.Tensor | None,
+    epsilon: float,
+    variance_size: int | None = None,
+) -> bool:
     return x_residual.dtype == x.dtype and _supports_rms_norm(x, weight, epsilon, variance_size)
 
 

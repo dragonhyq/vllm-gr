@@ -5,14 +5,14 @@
 from __future__ import annotations
 
 import gc
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 import torch
 
-from .input_batch import RequestState, prepare_input_batch
+from .input_batch import EagerInputBatch, RequestState, prepare_input_batch
 from .kv_cache import PagedKVCache
 
 if TYPE_CHECKING:
@@ -22,6 +22,12 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 
     from .attention import MLUAttentionMetadata
+
+
+LogitsProjection = Callable[[torch.Tensor], torch.Tensor]
+PrefixTablePreparer = Callable[
+    [tuple[str, ...], tuple[tuple[int, ...], ...], torch.Tensor], None
+]
 
 
 @dataclass(frozen=True)
@@ -147,7 +153,7 @@ class MLUModelRunner:
         scheduler_output: SchedulerOutput,
         *,
         decode_token_ids: Mapping[str, int],
-    ):
+    ) -> tuple[dict[str, RequestState], EagerInputBatch]:
         cache = self.kv_cache
         if cache is None:
             raise RuntimeError("MLU KV cache has not been initialized")
@@ -198,7 +204,7 @@ class MLUModelRunner:
         logits_indices: tuple[int, ...],
         metadata: MLUAttentionMetadata,
         *,
-        logits_projection=None,
+        logits_projection: LogitsProjection | None = None,
     ) -> torch.Tensor:
         from vllm.config import set_current_vllm_config
 
@@ -237,9 +243,9 @@ class MLUModelRunner:
         scheduler_output: SchedulerOutput,
         *,
         decode_token_ids: Mapping[str, int],
-        logits_projection=None,
+        logits_projection: LogitsProjection | None = None,
         output_request_ids: tuple[str, ...] | None = None,
-        prepare_prefix_table=None,
+        prepare_prefix_table: PrefixTablePreparer | None = None,
     ) -> EagerStepOutput:
         """Execute the full native logical frame and return one logits row/request.
 

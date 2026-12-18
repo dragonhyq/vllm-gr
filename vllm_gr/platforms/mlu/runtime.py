@@ -4,10 +4,11 @@
 
 from __future__ import annotations
 
-from importlib import metadata
-from importlib.util import find_spec
 import sys
 import types
+from importlib import metadata
+from importlib.util import find_spec
+from typing import Any
 
 from packaging.version import Version
 
@@ -26,7 +27,7 @@ def install_mlu_triton_compat() -> bool:
     if find_spec("triton") is None or find_spec("triton.experimental") is not None:
         return False
 
-    def _dummy_decorator(*args, **kwargs):
+    def _dummy_decorator(*args: Any, **kwargs: Any) -> Any:
         if len(args) == 1 and callable(args[0]) and not kwargs:
             return args[0]
         return lambda fn: fn

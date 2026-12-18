@@ -20,7 +20,7 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-    from vllm.v1.attention.backend import CommonAttentionMetadata
+    from vllm.v1.attention.backend import AttentionLayer, CommonAttentionMetadata
     from vllm.v1.kv_cache_interface import KVCacheSpec
 
 
@@ -149,7 +149,7 @@ class MLUAttentionImpl(AttentionImpl[MLUAttentionMetadata]):
 
     def forward(
         self,
-        layer,
+        layer: AttentionLayer,
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,

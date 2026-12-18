@@ -36,8 +36,11 @@ from .runtime import check_device, check_runtime, install_mlu_triton_compat
 if TYPE_CHECKING:
     from torch.nn import Module
     from vllm.config import VllmConfig
+    from vllm.sequence import IntermediateTensors
     from vllm.tasks import SupportedTask
+    from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+    from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
     from vllm.v1.worker.worker_base import CompilationTimes
 
 logger = logging.getLogger(__name__)
@@ -190,10 +193,17 @@ class MLUWorker(WorkerBase):
             encoder=0.0,
         )
 
-    def execute_model(self, scheduler_output, intermediate_tensors=None):
+    def execute_model(
+        self,
+        scheduler_output: SchedulerOutput,
+        intermediate_tensors: IntermediateTensors | None = None,
+    ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
         raise NotImplementedError("Native MLU GR Beam execution is not enabled yet")
 
-    def sample_tokens(self, grammar_output=None):
+    def sample_tokens(
+        self,
+        grammar_output: GrammarOutput | None = None,
+    ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
         raise NotImplementedError("Native MLU GR Beam execution is not enabled yet")
 
     def shutdown(self) -> None:
