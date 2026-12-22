@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 
-"""Run the OneRec Video-100 benchmark gate on CUDA or Ascend."""
+"""Run the OneRec Video-100 benchmark gate on CUDA, Ascend, or Cambricon MLU."""
 
 from __future__ import annotations
 
@@ -33,6 +33,7 @@ pytestmark = [
     pytest.mark.l4,
     pytest.mark.gpu_test,
     pytest.mark.npu_test,
+    pytest.mark.mlu_test,
     pytest.mark.model_test,
     pytest.mark.slow,
     pytest.mark.timeout(3000),
@@ -65,7 +66,17 @@ def detect_accelerator() -> tuple[str, str]:
     else:
         if torch_npu.npu.is_available():
             return "npu", torch_npu.npu.get_device_name()
-    raise pytest.fail.Exception("OneRec Video-100 requires a visible CUDA or Ascend device")
+    try:
+        import torch_mlu
+    except ModuleNotFoundError as exc:
+        if exc.name != "torch_mlu":
+            raise
+    else:
+        if torch_mlu.mlu.is_available():
+            return "mlu", torch_mlu.mlu.get_device_name()
+    raise pytest.fail.Exception(
+        "OneRec Video-100 requires a visible CUDA, Ascend, or Cambricon MLU device"
+    )
 
 
 def resolve_device_baseline(device: str, model: str) -> dict[str, str]:
@@ -91,7 +102,7 @@ def build_gr_overrides(model: Path, triples: Path, artifact: Path, backend: str)
         "beam_graph_enabled": backend == "cuda",
         "worker_decision": True,
         "constraint_table": {
-            "backend": "platform" if backend == "npu" else backend,
+            "backend": "platform" if backend in ("npu", "mlu") else backend,
             "max_top_k": BEAM_WIDTH,
             "path": str(artifact.resolve()),
             "digests": {"artifact": digest, "tokenizer": tokenizer_digest},
@@ -104,10 +115,14 @@ def build_gr_overrides(model: Path, triples: Path, artifact: Path, backend: str)
         overrides.update(beam_batch_sizes=[1], prefill_token_buckets=[1024, 2048, 4096, 8192])
     elif backend == "npu":
         overrides["beam_only"] = True
+    elif backend == "mlu":
+        overrides.update(beam_batch_sizes=[1], prefill_graph_enabled=False, head_slice=0)
     return overrides
 
 
-def server_command(model: str, port: int, gr_overrides: dict[str, Any]) -> list[str]:
+def server_command(
+    model: str, port: int, gr_overrides: dict[str, Any], *, backend: str | None = None
+) -> list[str]:
     return [
         sys.executable,
         "-m",
@@ -120,6 +135,11 @@ def server_command(model: str, port: int, gr_overrides: dict[str, Any]) -> list[
         *(
             ["--compilation-config", '{"ir_enable_torch_wrap":false}']
             if gr_overrides["constraint_table"]["backend"] == "cuda"
+            else []
+        ),
+        *(
+            ["--enforce-eager", "--no-enable-prefix-caching", "--dtype", "bfloat16"]
+            if backend == "mlu"
             else []
         ),
         "--gr-config",
@@ -209,8 +229,19 @@ def test_onerec_video_benchmark() -> None:
 
     device, accelerator = detect_accelerator()
     policy = resolve_device_baseline(device, accelerator)
+    backend = "npu" if device == "npu" else ("mlu" if device == "mlu" else "cuda")
+    if backend == "mlu":
+        from vllm_gr.platforms.mlu import profile as mlu_profile
+
+        supported_widths = tuple(
+            getattr(mlu_profile, "MLU_BEAM_WIDTHS", (mlu_profile.MLU_BEAM_WIDTH,))
+        )
+        if BEAM_WIDTH not in supported_widths:
+            pytest.skip(
+                f"OneRec Video-100 requires beam_width={BEAM_WIDTH}, "
+                f"but the current MLU profile only supports widths {supported_widths}"
+            )
     dataset = download_datasets()
-    backend = "npu" if device == "npu" else "cuda"
     accuracy_mode = policy["ACCURACY_FAILURE_MODE"]
     accuracy_gates = [float(policy[key]) for key in ACCURACY_THRESHOLDS]
     performance_gates = {
@@ -299,7 +330,7 @@ def test_onerec_video_benchmark() -> None:
         accuracy_gates,
         accuracy_mode,
         performance_gates["offline elapsed_time"],
-        expected_samples=OFFLINE_PROMPTS if device == "npu" else None,
+        expected_samples=OFFLINE_PROMPTS if device in ("npu", "mlu") else None,
     )
 
     port = int(os.environ.get("VLLM_GR_BENCHMARK_PORT") or "7000")
@@ -315,7 +346,9 @@ def test_onerec_video_benchmark() -> None:
         "1",
     ]
     serving_module = f"{BENCHMARK_MODULE}.one_rec_main"
-    with subprocess.Popen(server_command(model, port, overrides), cwd=REPO_ROOT) as server:
+    with subprocess.Popen(
+        server_command(model, port, overrides, backend=backend), cwd=REPO_ROOT
+    ) as server:
         try:
             wait_for_server(server, port, timeout)
             run_module(

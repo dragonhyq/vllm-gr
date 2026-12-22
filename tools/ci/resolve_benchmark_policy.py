@@ -220,7 +220,7 @@ def _validate_policy(raw_policy: object) -> dict[str, Any]:
     failure_modes = _validate_failure_modes(policy["failure_modes"], version)
 
     overrides = _mapping(policy["device_overrides"], "policy.device_overrides")
-    extra_devices = sorted(set(overrides) - {"gpu", "npu"})
+    extra_devices = sorted(set(overrides) - {"gpu", "npu", "mlu"})
     if extra_devices:
         raise PolicyError(
             "policy.device_overrides has unsupported devices: " + ", ".join(extra_devices)
@@ -276,8 +276,8 @@ def load_policy(path: Path) -> dict[str, Any]:
 
 def resolve_policy(policy: dict[str, Any], device: str, board_id: str) -> dict[str, str]:
     """Apply a device/board override and return benchmark environment values."""
-    if device not in {"gpu", "npu"}:
-        raise PolicyError(f"device must be gpu or npu, got {device!r}")
+    if device not in {"gpu", "npu", "mlu"}:
+        raise PolicyError(f"device must be gpu, npu, or mlu, got {device!r}")
     validated = _validate_policy(policy)
     thresholds = deepcopy(validated["thresholds"])
     boards = validated["device_overrides"].get(device, {}).get("boards", {})
@@ -374,7 +374,7 @@ def _parse_args() -> argparse.Namespace:
     source.add_argument("--policy-file", type=Path)
     source.add_argument("--bootstrap-strict", action="store_true")
     parser.add_argument("--validate-only", action="store_true")
-    parser.add_argument("--device", choices=("gpu", "npu"))
+    parser.add_argument("--device", choices=("gpu", "npu", "mlu"))
     parser.add_argument("--board-id", default="unknown")
     parser.add_argument("--source-ref")
     parser.add_argument("--github-env", type=Path)

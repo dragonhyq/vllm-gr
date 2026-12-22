@@ -14,12 +14,12 @@ import psutil
 import pytest
 import torch
 
+from tests.helpers.accelerator import require_accelerator
 from vllm_gr.config.parser import gr_config_from_mapping
 from vllm_gr.entrypoints.gr import GRLLM
 from vllm_gr.sampling_params import BeamSearchParams
 
-if not torch.cuda.is_available():
-    pytest.skip("beam_search requires CUDA", allow_module_level=True)
+_DEVICE_TYPE = require_accelerator("cuda", "mlu", allow_module_level=True)
 
 
 def _run_offline_beam_search(
@@ -87,7 +87,11 @@ def _run_offline_beam_search(
 
             processes = list(llm.llm_engine.engine_core.resources.engine_manager.processes)
             runner = llm.collective_rpc("onerec_scheduler_runner")[0]
-            assert runner == "vllm_gr.v1.worker.cuda.v2.model_runner.CudaGRModelRunnerV2", runner
+            expected_runner = {
+                "cuda": "vllm_gr.v1.worker.cuda.v2.model_runner.CudaGRModelRunnerV2",
+                "mlu": "vllm_gr.v1.worker.mlu.model_runner.MLUGRModelRunner",
+            }[_DEVICE_TYPE]
+            assert runner == expected_runner, runner
             llm.collective_rpc("onerec_scheduler_observe")
         start = time.perf_counter()
         for _ in range(max(1, loops)):
@@ -224,6 +228,11 @@ def _run_offline_gr_beam_search_target(loops: int) -> None:
 @pytest.mark.slow  # type: ignore
 @pytest.mark.timeout(600)  # spawn subprocess compiles + loads engine twice
 def test_offline_gr_beam_search(loops: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    if _DEVICE_TYPE == "mlu":
+        pytest.skip(
+            "MLU GR currently supports eager B=1 fixed-width Beam only "
+            "(B=4 and graph capture are not yet enabled)"
+        )
     monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER", raising=False)
     ctx = multiprocessing.get_context("spawn")
     p = ctx.Process(
@@ -262,6 +271,11 @@ def _run_unconstrained_target(work_dir: Path, full_prefill: bool = False) -> Non
 def test_offline_unconstrained_beam_search(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, eager: bool, full_prefill: bool
 ) -> None:
+    if _DEVICE_TYPE == "mlu":
+        pytest.skip(
+            "Unconstrained B=1/B=4 Beam search is not yet supported on MLU "
+            "(MLU GR currently requires a single-Trie platform constraint table)"
+        )
     monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER", raising=False)
     monkeypatch.setenv("VLLM_GR_TEST_EAGER", str(int(eager)))
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "1")
@@ -278,4 +292,4 @@ def test_offline_unconstrained_beam_search(
             process.join()
 
 
-pytestmark = pytest.mark.gpu_test
+pytestmark = [pytest.mark.gpu_test, pytest.mark.mlu_test]

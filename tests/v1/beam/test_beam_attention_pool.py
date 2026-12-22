@@ -8,6 +8,7 @@ from __future__ import annotations
 import pytest
 import torch
 
+from tests.helpers.accelerator import require_accelerator
 from tests.helpers.beam_attention_pool import (
     assert_accelerator_reset_contract,
     make_pool,
@@ -164,9 +165,10 @@ def test_pool_attributes_stored_correctly() -> None:
 
 
 @pytest.mark.gpu_test  # type: ignore[misc]
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")  # type: ignore[misc]
+@pytest.mark.mlu_test  # type: ignore[misc]
 def test_cuda_pool_reset_preserves_addresses() -> None:
-    assert_accelerator_reset_contract(torch.device("cuda"))
+    device_type = require_accelerator("cuda", "mlu")
+    assert_accelerator_reset_contract(torch.device(device_type))
 
 
 pytestmark = pytest.mark.cpu_test
