@@ -99,6 +99,50 @@ steps:
       queue: medium_cpu_queue_premerge
     command: python3 .buildkite/common/scripts/upload_pipeline.py --upload .buildkite/test-npu-nightly.yml
 
+  - label: "MLU Ready Tests"
+    key: mlu-ready
+    if: >-
+      build.pull_request.id != null &&
+      build.pull_request.base_branch == "main" &&
+      build.pull_request.draft == false &&
+      build.pull_request.labels includes "mlu" &&
+      build.pull_request.labels includes "ready"
+    agents:
+      queue: cambricon-mlu
+    timeout_in_minutes: 60
+    soft_fail: true
+    command: 'python3 "$$MLU_DISPATCH" --suite ready'
+
+  - label: "MLU Merge Tests"
+    key: mlu-merge
+    if: >-
+      build.pull_request.id != null &&
+      build.pull_request.base_branch == "main" &&
+      build.pull_request.draft == false &&
+      build.pull_request.labels includes "mlu" &&
+      build.pull_request.labels includes "merge-test"
+    agents:
+      queue: cambricon-mlu
+    timeout_in_minutes: 60
+    soft_fail: true
+    command: 'python3 "$$MLU_DISPATCH" --suite merge'
+
+  - label: "MLU Nightly OneRec Eager Beam Search E2E"
+    key: mlu-nightly-onerec-eager-beam
+    if: >-
+      (build.branch == "main" && build.pull_request.id == null &&
+       build.env("NIGHTLY") == "1") ||
+      (build.pull_request.id != null &&
+       build.pull_request.base_branch == "main" &&
+       build.pull_request.draft == false &&
+       build.pull_request.labels includes "mlu" &&
+       build.pull_request.labels includes "nightly-test")
+    agents:
+      queue: cambricon-mlu
+    timeout_in_minutes: 120
+    soft_fail: true
+    command: 'python3 "$$MLU_DISPATCH" --suite nightly'
+
   - wait: ~
     continue_on_failure: true
 
