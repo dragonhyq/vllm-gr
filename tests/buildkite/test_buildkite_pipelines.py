@@ -137,3 +137,43 @@ def test_npu_ready_beam_search_performance() -> None:
         f"{root}/run-*/b*/measurement.json",
         f"{root}/**/*.log",
     }
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("key", "stage_label", "suite", "allow_main_nightly"),
+    [
+        ("mlu-ready", "ready", "ready", False),
+        ("mlu-merge", "merge-test", "merge", False),
+        ("mlu-nightly-onerec-eager-beam", "nightly-test", "nightly", True),
+    ],
+)
+def test_mlu_ci_steps_gate_on_mlu_label_and_use_self_hosted_queue(
+    key: str, stage_label: str, suite: str, allow_main_nightly: bool
+) -> None:
+    config = yaml.safe_load((REPO_ROOT / ".buildkite/ci-steps.yml").read_text(encoding="utf-8"))
+    jobs = {step["key"]: step for step in config["steps"] if "key" in step}
+    assert key in jobs
+    job = jobs[key]
+    assert job["agents"] == {"queue": "cambricon-mlu"}
+    assert "depends_on" not in job
+    assert job["soft_fail"] is True
+    assert job["command"] == f'python3 "$$MLU_DISPATCH" --suite {suite}'
+    condition = job["if"]
+    assert "build.pull_request.id != null" in condition
+    assert 'build.pull_request.base_branch == "main"' in condition
+    assert "build.pull_request.draft == false" in condition
+    assert 'build.pull_request.labels includes "mlu"' in condition
+    assert f'build.pull_request.labels includes "{stage_label}"' in condition
+    if allow_main_nightly:
+        assert 'build.env("NIGHTLY") == "1"' in condition
+    else:
+        assert "build.branch ==" not in condition
+
+
+def test_mlu_nightly_runner_targets_onerec_eager_beam_e2e() -> None:
+    runner = REPO_ROOT / "tools/ci/run_mlu_tests.sh"
+    assert runner.is_file()
+    script = runner.read_text(encoding="utf-8")
+    target = "tests/mlu/e2e/test_beam_reorder_mlu.py"
+    assert target in script
+    assert (REPO_ROOT / target).is_file()
