@@ -3,8 +3,7 @@
 """
 Setup script for vllm-gr with hardware-dependent installation.
 
-This setup.py routes CUDA, NPU, MLU and CPU dependencies without extras.
-Use VLLM_GR_TARGET_DEVICE=mlu when building for a prepared Cambricon runtime.
+This setup.py routes CUDA, NPU and CPU dependencies without extras.
 """
 
 import logging
@@ -19,7 +18,7 @@ from packaging.version import Version
 
 logger = logging.getLogger("vllm_gr.setup")
 
-_VALID_DEVICES = frozenset(("cuda", "npu", "cpu", "musa", "mlu"))
+_VALID_DEVICES = frozenset(("cuda", "npu", "cpu", "musa"))
 VLLM_GR_BASE_VERSION = "0.36.0rc0"
 ROOT_DIR = Path(__file__).resolve().parent
 _SCM_OVERRIDE = "SETUPTOOLS_SCM_PRETEND_VERSION_FOR_VLLM_GR"
@@ -143,7 +142,6 @@ def get_vllm_gr_version() -> str:
         - <version>+npu
         - <version>+cpu
         - <version>+musa
-        - <version>+mlu
 
     Environment variables:
         VLLM_GR_VERSION_OVERRIDE: Override version completely

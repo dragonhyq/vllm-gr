@@ -109,12 +109,6 @@ def _load_setup_module() -> _SetupModule:
             {"msgspec", "regex", "safetensors", "pyyaml"},
             {"vllm", "torch", "opencv-python-headless"},
         ),
-        (
-            "mlu",
-            {"msgspec", "regex", "safetensors>=0.6.2", "PyYAML>=6.0", "numpy==2.2.6"},
-            {"msgspec", "regex", "safetensors", "pyyaml"},
-            {"vllm"},
-        ),
     ],
 )
 def test_get_install_requires_by_device(
@@ -138,8 +132,7 @@ def test_get_install_requires_by_device(
     assert expected_subset.issubset(requirements)
     assert expected_packages.issubset(package_names)
     assert package_names.isdisjoint(excluded_packages)
-    pandas_pin = _requirement_line(device, "pandas") if device == "mlu" else "pandas>=3.0.0"
-    assert {req for req in requirements if Requirement(req).name == "pandas"} == {pandas_pin}
+    assert {req for req in requirements if Requirement(req).name == "pandas"} == {"pandas>=3.0.0"}
     if "vllm" in expected_packages:
         assert f"vllm=={gr_setup.VLLM_GR_BASE_VERSION}" in requirements
 
@@ -157,7 +150,7 @@ def test_common_requirements_exclude_vllm_and_dev_tools() -> None:
 def test_device_requirements_include_common() -> None:
     load_requirements = _load_setup_module().load_requirements
     common = set(load_requirements(COMMON_FILE))
-    for device in ("cpu", "cuda", "npu", "musa", "mlu"):
+    for device in ("cpu", "cuda", "npu", "musa"):
         requirements = load_requirements(COMMON_FILE.with_name(f"{device}.txt"))
         assert common.issubset(requirements), device
 
@@ -230,7 +223,7 @@ def _assert_version(module: _SetupModule, expected: str) -> None:
     assert dict(os.environ) == before
 
 
-@pytest.mark.parametrize("device", ["cuda", "npu", "mlu", "cpu", "musa"])  # type: ignore[misc]
+@pytest.mark.parametrize("device", ["cuda", "npu", "cpu", "musa"])  # type: ignore[misc]
 def test_release_version_by_device(version_source: _SetupModule, device: str) -> None:
     version_source._cached_device = device
     suffix = "" if device == "cuda" else f"+{device}"
@@ -329,7 +322,7 @@ def test_failed_version_write_restores_override(
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "source_version", ["0.30.1", "0.30.1+cpu", "0.30.1+npu", "0.30.1+mlu"]
+    "source_version", ["0.30.1", "0.30.1+cpu", "0.30.1+npu"]
 )
 def test_sdist_version_is_authoritative_across_devices(
     version_source: _SetupModule, source_version: str
@@ -339,7 +332,7 @@ def test_sdist_version_is_authoritative_across_devices(
     (version_source.ROOT_DIR / "PKG-INFO").write_text(
         f"Metadata-Version: 2.1\nName: vllm-gr\nVersion: {source_version}\n"
     )
-    for device in ("cuda", "npu", "mlu", "cpu"):
+    for device in ("cuda", "npu", "cpu"):
         version_source._cached_device = device
         _assert_version(version_source, source_version)
 
@@ -382,9 +375,6 @@ def package_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         ("cuda", "cuda"),
         ("npu", "npu"),
         ("npu", None),
-        ("mlu", "mlu"),
-        ("mlu", None),
-        ("mlu", "cuda"),
         ("cpu", "cpu"),
         ("musa", "musa"),
         ("cpu", "cuda"),
@@ -477,8 +467,6 @@ def test_sdist_wheel_metadata(
     )
     direct = unconditional_specifiers(requirements)
     assert direct == unconditional_specifiers(expected_requirements)
-    if wheel_device == "mlu":
-        assert direct["pandas"] == {"==2.3.3"}
     if wheel_device in {"cuda", "npu"}:
         assert direct["vllm"] == {"==0.36.0rc0"}
     else:
@@ -494,7 +482,7 @@ def test_sdist_wheel_metadata(
 
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.parametrize(  # type: ignore[misc]
-    ("device", "unexpected_vllm"), [("mlu", False), ("mlu", True), ("npu", False)]
+    ("device", "unexpected_vllm"), [("npu", False)]
 )
 def test_wheel_smoke_for_implicit_sdist(
     monkeypatch: pytest.MonkeyPatch, package_source: Path, device: str, unexpected_vllm: bool

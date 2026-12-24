@@ -27,9 +27,9 @@ def package_files(wheel: Path) -> set[str]:
 
 
 def main() -> None:
-    if os.environ.get("VLLM_GR_TARGET_DEVICE") not in {"cpu", "cuda", "mlu", "musa", "npu"}:
+    if os.environ.get("VLLM_GR_TARGET_DEVICE") not in {"cpu", "cuda", "musa", "npu"}:
         raise SystemExit(
-            "Set VLLM_GR_TARGET_DEVICE to cpu, cuda, mlu, musa or npu for both builds."
+            "Set VLLM_GR_TARGET_DEVICE to cpu, cuda, musa or npu for both builds."
         )
     (wheel,) = (ROOT / "dist").glob("*.whl")
     (sdist,) = (ROOT / "dist").glob("*.tar.gz")

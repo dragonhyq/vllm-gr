@@ -86,26 +86,11 @@ def npu_platform_plugin() -> str | None:
     return None
 
 
-def mlu_platform_plugin() -> str | None:
-    from vllm.platforms import current_platform
-
-    # The built-in GR platform extends the exact vendor class. A third-party
-    # subclass must supply its own GR integration to retain its Worker behavior.
-    cls = type(current_platform)
-    if current_platform.device_type == "mlu" and (cls.__module__, cls.__qualname__) == (
-        "vllm_mlu.platforms.mlu",
-        "MLUPlatform",
-    ):
-        return "vllm_gr.platforms.mlu.platform.MLUGRPlatform"
-    return None
-
-
 BUILTIN_PROBES = {
     "cuda": cuda_platform_plugin,
     "rocm": rocm_platform_plugin,
     "ascend": npu_platform_plugin,
     "musa": musa_platform_plugin,
-    "mlu": mlu_platform_plugin,
 }
 
 

@@ -313,23 +313,6 @@ implements the native DeviceAllocator contract.
 
 Risk: `medium`; process roles: `main`, `engine_core`, `worker`
 
-### GR-PATCH-025 — MLU additional_config Filter
-
-Scope: `backend`; backend ID: `mlu`
-
-Owner: `vllm_gr/platforms/mlu/config_patch.py`
-
-Installer: `vllm_gr.platforms.mlu.config_patch.apply_mlu_config_patch`
-
-When the mapping contains GR transport keys, the vendor parser receives a
-shallow copy with only those keys removed. Non-mappings and native-only
-mappings reach the vendor unchanged. The paired vendor parser copies the
-mapping and does not cache the input config identity. Its indexer compatibility
-path can replace `attention_config`; the filter propagates that replacement to
-the live config without replacing its `additional_config` mapping.
-
-Risk: `high`; process roles: `main`, `engine_core`, `worker`
-
 ### GR-PATCH-026 - Ascend JIT model construction
 
 Scope: `backend`; backend ID: `ascend`

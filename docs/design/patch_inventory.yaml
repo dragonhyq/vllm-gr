@@ -13,9 +13,6 @@ current_runtime:
     vllm: 0.36.0rc0
   npu:
     vllm: 0.36.0rc0
-  mlu:
-    vllm: 0.34.0
-    vllm_mlu: 0.18.1
 patches:
 - id: GR-PATCH-000
   scope: core
@@ -272,24 +269,6 @@ patches:
   risk: medium
   contract: native-ascend-allocator-cleanup
   removal_condition: TorchNPU implements the native torch.accelerator DeviceAllocator contract
-- id: GR-PATCH-025
-  scope: backend
-  backend_id: mlu
-  owner: vllm_gr/platforms/mlu/config_patch.py
-  installer: vllm_gr.platforms.mlu.config_patch.apply_mlu_config_patch
-  activation: the selected MLU backend installs the filter before vendor configuration is parsed in the frontend, EngineCore, and Worker.
-    Only mappings with GR transport keys use a filtered shallow copy; preserve vendor attention_config replacement on the live engine config.
-  validator_or_test:
-  - tests/mlu/platforms/test_mlu_config_patch.py
-  - tests/mlu/platforms/test_mlu_runtime_contracts.py::test_mlu_backend_inventory_matches_declared_runtime
-  process_roles:
-  - main
-  - engine_core
-  - worker
-  target: vllm_mlu.mlu_config.MluConfig.from_vllm_config
-  risk: high
-  contract: mlu-config-additional-config-keys
-  removal_condition: Cambricon vLLM accepts GR transport keys in additional_config or exposes a separate config namespace
 - id: GR-PATCH-026
   scope: backend
   backend_id: ascend
