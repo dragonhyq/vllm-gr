@@ -37,6 +37,20 @@ class MLUAttentionMetadata(AttentionMetadata):
     slot_mapping: torch.Tensor | None
 
 
+@dataclass
+class BeamDecodeMetadata(AttentionMetadata):
+    block_table: torch.Tensor
+    prefix_lens: torch.Tensor
+    cu_seqlens_q: torch.Tensor
+    cu_seqlens_kv: torch.Tensor
+    max_prefix_len: int
+    suffix_caches: dict[str, tuple[torch.Tensor, torch.Tensor]]
+    decode_step: int
+    slot_mapping: None = None
+    suffix_block_table: torch.Tensor | None = None
+    suffix_context_lens: torch.Tensor | None = None
+
+
 class MLUMetadataBuilder(AttentionMetadataBuilder[MLUAttentionMetadata]):
     def __init__(
         self,
@@ -146,6 +160,94 @@ class MLUAttentionImpl(AttentionImpl[MLUAttentionMetadata]):
         self.num_kv_heads = num_kv_heads or num_heads
         self.head_size = head_size
         self.scale = scale
+        self.decode_mode = "mlu_cascade"
+
+    def _forward_beam_decode(
+        self,
+        layer: AttentionLayer,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        kv_cache: torch.Tensor,
+        metadata: BeamDecodeMetadata,
+        output: torch.Tensor,
+    ) -> torch.Tensor:
+        import torch_mlu_ops as tmo
+
+        if kv_cache.numel() == 0:
+            raise ValueError("Beam Decode attention requires an initialized paged KV cache")
+        suffix_k, suffix_v = metadata.suffix_caches[layer.layer_name]
+        batch_size, beam_width, _, steps, _ = suffix_k.shape
+        rows = batch_size * beam_width
+        k_bw = k.reshape(batch_size, beam_width, self.num_kv_heads, self.head_size)
+        v_bw = v.reshape(batch_size, beam_width, self.num_kv_heads, self.head_size)
+
+        step = metadata.decode_step
+        suffix_k[:, :, :, step, :].copy_(k_bw)
+        suffix_v[:, :, :, step, :].copy_(v_bw)
+
+        # 1. Shared paged prefix attention across all W beams of each request (non-causal).
+        key_cache = kv_cache[0]
+        value_cache = kv_cache[1]
+        out_p = torch.empty_like(q, memory_format=torch.contiguous_format)
+        out_p, lse_p = tmo.flash_attention(
+            q,
+            key_cache,
+            value_cache,
+            out_p,
+            metadata.cu_seqlens_q,
+            metadata.cu_seqlens_kv,
+            None,
+            None,
+            beam_width,
+            metadata.max_prefix_len,
+            self.scale,
+            False,
+            -1,
+            -1,
+            torch.float32,
+            True,
+            metadata.block_table,
+        )
+
+        # 2. Decode-optimized single-query suffix attention directly on PackedSuffixKV.
+        suffix_bt = metadata.suffix_block_table
+        if suffix_bt is None:
+            suffix_bt = torch.arange(rows, dtype=torch.int32, device=q.device).unsqueeze(1)
+        suffix_lens = metadata.suffix_context_lens
+        if suffix_lens is None:
+            suffix_lens = torch.full(
+                (rows,), metadata.decode_step + 1, dtype=torch.int32, device=q.device
+            )
+
+        out_s = torch.empty_like(q, memory_format=torch.contiguous_format)
+        _, lse_s = tmo.single_query_cached_kv_attn(
+            q.unsqueeze(1),
+            suffix_k.flatten(0, 1),
+            suffix_v.flatten(0, 1),
+            out_s.unsqueeze(1),
+            suffix_bt,
+            suffix_lens,
+            None,
+            None,
+            None,
+            steps,
+            -1,
+            -1,
+            self.scale,
+            return_lse=True,
+            compute_dtype=torch.float32,
+        )
+
+        # 3. Exact online-softmax LSE merge of prefix and suffix outputs.
+        lse_p_row = lse_p.transpose(0, 1)
+        lse_s_row = lse_s.squeeze(-1)
+        max_lse = torch.maximum(lse_p_row, lse_s_row)
+        wp = torch.exp(lse_p_row - max_lse).unsqueeze(-1)
+        ws = torch.exp(lse_s_row - max_lse).unsqueeze(-1)
+        merged = (out_p.float() * wp + out_s.float() * ws) / (wp + ws)
+        output.copy_(merged.to(output.dtype))
+        return output
 
     def forward(
         self,
@@ -154,7 +256,7 @@ class MLUAttentionImpl(AttentionImpl[MLUAttentionMetadata]):
         key: torch.Tensor,
         value: torch.Tensor,
         kv_cache: torch.Tensor,
-        attn_metadata: MLUAttentionMetadata | None,
+        attn_metadata: MLUAttentionMetadata | BeamDecodeMetadata | None,
         output: torch.Tensor,
         output_scale: torch.Tensor | None = None,
         output_block_scale: torch.Tensor | None = None,
@@ -165,6 +267,16 @@ class MLUAttentionImpl(AttentionImpl[MLUAttentionMetadata]):
             raise NotImplementedError("MLU V2 does not support quantized attention output")
         if attn_metadata is None:
             return output.zero_()
+        if isinstance(attn_metadata, BeamDecodeMetadata):
+            return self._forward_beam_decode(
+                layer,
+                query,
+                key,
+                value,
+                kv_cache,
+                attn_metadata,
+                output,
+            )
         if not attn_metadata.seq_lens:
             return output
 
