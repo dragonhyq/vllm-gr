@@ -86,8 +86,9 @@ for module_name in (
     assert module_name not in sys.modules, module_name
 
 from vllm_gr.platforms import BUILTIN_PROBES
-assert set(BUILTIN_PROBES) == {"cuda", "rocm", "ascend", "musa"}
+assert set(BUILTIN_PROBES) == {"cuda", "rocm", "ascend", "musa", "mlu"}
 assert "torch_npu" not in sys.modules
+assert "torch_mlu" not in sys.modules
 
 from tests.helpers.native_platform import native_platform
 import vllm.platforms
@@ -439,9 +440,11 @@ for suffix in (
 unexpected = [
     name for name in sys.modules
     if name.startswith((
-        "vllm_gr.v1.worker.cuda.", "vllm_gr.platforms.npu.",
+        "vllm_gr.v1.worker.cuda.",
+        "vllm_gr.platforms.npu.",
+        "vllm_gr.platforms.mlu.",
     ))
-    or name.partition(".")[0] in ("torch_npu",)
+    or name.partition(".")[0] in ("torch_npu", "torch_mlu")
 ]
 assert not unexpected, unexpected
 """
