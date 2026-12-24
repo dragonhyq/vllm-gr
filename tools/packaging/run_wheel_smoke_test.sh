@@ -106,6 +106,11 @@ for module in (
     "platforms.npu.acl_graph",
     "platforms.npu.ops.xllm",
     "platforms.npu.ops.xattention",
+    "platforms.mlu.platform",
+    "platforms.mlu.gr_platform",
+    "platforms.mlu.worker",
+    "platforms.mlu.model_runner",
+    "platforms.mlu.attention",
 ):
     if not origin.parent.joinpath(*module.split(".")).with_suffix(".py").is_file():
         raise SystemExit(f"module missing from installed wheel: {module}")
@@ -141,13 +146,13 @@ if not overridden and sdist_metadata.is_file():
 elif not overridden:
     local = Version(version).local
     suffix = local.split(".")[-1] if local else None
-    if target in {"cpu", "musa", "npu"} and suffix != target:
+    if target in {"cpu", "mlu", "musa", "npu"} and suffix != target:
         raise SystemExit(f"{target} wheel has wrong version suffix: {version}")
-    if target == "cuda" and suffix in {"cpu", "musa", "npu"}:
+    if target == "cuda" and suffix in {"cpu", "mlu", "musa", "npu"}:
         raise SystemExit(f"CUDA wheel has wrong version suffix: {version}")
 if "regex" not in requirements:
     raise SystemExit("wheel is missing its direct regex dependency")
-if target in {"cuda", "npu"}:
+if target in {"cuda", "npu", "mlu"}:
     pin = next(
         line.split("#", 1)[0].strip()
         for line in (source_dir / f"requirements/{target}.txt").read_text().splitlines()
@@ -162,9 +167,17 @@ if target == "npu":
                and ep.value == "vllm_gr.platforms.npu:register"
                for ep in metadata.distribution("vllm-gr").entry_points):
         raise SystemExit("native Ascend platform entry point missing from installed wheel")
+if target == "mlu":
+    for name in ("vllm-mlu", "torch", "torch-mlu", "torch-mlu-ops", "triton"):
+        if name in requirements:
+            raise SystemExit(f"MLU wheel unexpectedly depends on vendor runtime {name}")
+    if not any(ep.group == "vllm.platform_plugins" and ep.name == "vllm_gr_mlu"
+               and ep.value == "vllm_gr.platforms.mlu:register"
+               for ep in metadata.distribution("vllm-gr").entry_points):
+        raise SystemExit("native MLU platform entry point missing from installed wheel")
 if target in {"cpu", "musa"} and "vllm" in requirements:
     raise SystemExit(f"{target} wheel unexpectedly depends on vLLM")
-if target == "npu":
+if target in {"npu", "mlu"}:
     load_requirements = run_path(str(source_dir / "setup.py"))["load_requirements"]
     target_requirements = load_requirements(source_dir / f"requirements/{target}.txt")
     try:

@@ -87,6 +87,7 @@ vllm_gr = "vllm_gr.plugin:register"
 
 [project.entry-points."vllm.platform_plugins"]
 vllm_gr_ascend = "vllm_gr.platforms.npu:register"
+vllm_gr_mlu = "vllm_gr.platforms.mlu:register"
 
 [project.scripts]
 vllm-gr-sidecar = "vllm_gr.sidecar.__main__:main"
