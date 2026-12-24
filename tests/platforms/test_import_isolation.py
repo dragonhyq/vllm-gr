@@ -75,13 +75,9 @@ assert "vllm_gr.config.models" not in sys.modules
 
 for module_name in (
     "torch_npu",
-    "torch_mlu",
     "vllm_ascend",
-    "vllm_mlu",
     "vllm_musa",
-    "vllm_gr.platforms.mlu.platform",
     "vllm_gr.platforms.musa.platform",
-    "vllm_gr.v1.worker.mlu.worker",
     "vllm_gr.v1.attention.backends.beam_attn_gpu",
     "vllm_gr.platforms.npu.runtime",
     "vllm_gr.platforms.npu.kv_cache",
@@ -90,7 +86,7 @@ for module_name in (
     assert module_name not in sys.modules, module_name
 
 from vllm_gr.platforms import BUILTIN_PROBES
-assert set(BUILTIN_PROBES) == {"cuda", "rocm", "ascend", "musa", "mlu"}
+assert set(BUILTIN_PROBES) == {"cuda", "rocm", "ascend", "musa"}
 assert "torch_npu" not in sys.modules
 
 from tests.helpers.native_platform import native_platform
@@ -99,8 +95,6 @@ vllm.platforms.current_platform = native_platform("CUDA", "cuda")
 from vllm_gr.platforms import get_current_gr_platform
 assert get_current_gr_platform().backend_id == "cuda"
 assert "vllm_gr.platforms.npu.gr_platform" not in sys.modules
-assert not any(name.startswith("vllm_gr.platforms.mlu") for name in sys.modules)
-assert not any(name.startswith("vllm_gr.v1.worker.mlu") for name in sys.modules)
 assert "vllm_musa" not in sys.modules
 assert "vllm_gr.platforms.musa.platform" not in sys.modules
 
@@ -216,9 +210,6 @@ blocked = (
     "vllm_gr.platforms.npu.spawn_patch",
     "vllm_gr.platforms.npu.kv_cache",
     "vllm_gr.platforms.npu.model_runner",
-    "vllm_gr.platforms.mlu.platform",
-    "vllm_gr.platforms.mlu.config_patch",
-    "vllm_gr.v1.worker.mlu.worker",
 )
 
 def reject_ascend(event, args):
@@ -449,9 +440,8 @@ unexpected = [
     name for name in sys.modules
     if name.startswith((
         "vllm_gr.v1.worker.cuda.", "vllm_gr.platforms.npu.",
-        "vllm_gr.v1.worker.mlu.", "vllm_gr.platforms.mlu",
     ))
-    or name.partition(".")[0] in ("torch_npu", "torch_mlu", "vllm_mlu")
+    or name.partition(".")[0] in ("torch_npu",)
 ]
 assert not unexpected, unexpected
 """
