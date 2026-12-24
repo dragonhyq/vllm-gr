@@ -99,7 +99,6 @@ for path in (
     "vllm_gr/v1/worker/cuda/gpu_stage_hooks.py",
     "vllm_gr/v1/worker/cuda/v2/gpu_model_runner_v2_patch.py",
     "vllm_gr/v1/worker/cuda/v2/gpu_model_runner_v2_resources.py",
-    "vllm_gr/v1/worker/mlu/worker.py",
     "vllm_gr/platforms/npu/gr/platform.py",
     "vllm_gr/platforms/npu/gr/worker.py",
     "vllm_ascend_native/__init__.py",
@@ -146,9 +145,9 @@ if not overridden and sdist_metadata.is_file():
 elif not overridden:
     local = Version(version).local
     suffix = local.split(".")[-1] if local else None
-    if target in {"cpu", "mlu", "musa", "npu"} and suffix != target:
+    if target in {"cpu", "musa", "npu"} and suffix != target:
         raise SystemExit(f"{target} wheel has wrong version suffix: {version}")
-    if target == "cuda" and suffix in {"cpu", "mlu", "musa", "npu"}:
+    if target == "cuda" and suffix in {"cpu", "musa", "npu"}:
         raise SystemExit(f"CUDA wheel has wrong version suffix: {version}")
 if "regex" not in requirements:
     raise SystemExit("wheel is missing its direct regex dependency")
@@ -167,13 +166,9 @@ if target == "npu":
                and ep.value == "vllm_gr.platforms.npu:register"
                for ep in metadata.distribution("vllm-gr").entry_points):
         raise SystemExit("native Ascend platform entry point missing from installed wheel")
-if target in {"cpu", "mlu", "musa"} and "vllm" in requirements:
+if target in {"cpu", "musa"} and "vllm" in requirements:
     raise SystemExit(f"{target} wheel unexpectedly depends on vLLM")
-if target == "mlu":
-    for name in ("vllm-mlu", "torch", "torch-mlu", "torch-mlu-ops", "triton"):
-        if name in requirements:
-            raise SystemExit(f"MLU wheel unexpectedly depends on vendor runtime {name}")
-if target in {"mlu", "npu"}:
+if target == "npu":
     load_requirements = run_path(str(source_dir / "setup.py"))["load_requirements"]
     target_requirements = load_requirements(source_dir / f"requirements/{target}.txt")
     try:
@@ -213,9 +208,5 @@ PY
 
 echo "Running packaging metadata tests"
 "$PYTHON" -m pytest --confcutdir=tests/packaging tests/packaging/test_install_metadata.py -q
-if [[ "$WHEEL_TARGET_DEVICE" == "mlu" ]]; then
-    echo "Running MLU packaging metadata tests"
-    "$PYTHON" -m pytest --confcutdir=tests/mlu/packaging tests/mlu/packaging/test_mlu_wheel_requirements.py -q
-fi
 
 echo "Wheel smoke test completed successfully."
