@@ -47,6 +47,7 @@ class BeamDecodeMetadata(AttentionMetadata):
     suffix_caches: dict[str, tuple[torch.Tensor, torch.Tensor]]
     decode_step: int
     slot_mapping: None = None
+    step_tensor: torch.Tensor | None = None
     suffix_block_table: torch.Tensor | None = None
     suffix_context_lens: torch.Tensor | None = None
 
@@ -182,9 +183,13 @@ class MLUAttentionImpl(AttentionImpl[MLUAttentionMetadata]):
         k_bw = k.reshape(batch_size, beam_width, self.num_kv_heads, self.head_size)
         v_bw = v.reshape(batch_size, beam_width, self.num_kv_heads, self.head_size)
 
-        step = metadata.decode_step
-        suffix_k[:, :, :, step, :].copy_(k_bw)
-        suffix_v[:, :, :, step, :].copy_(v_bw)
+        if metadata.step_tensor is not None:
+            suffix_k.index_copy_(3, metadata.step_tensor, k_bw.unsqueeze(3))
+            suffix_v.index_copy_(3, metadata.step_tensor, v_bw.unsqueeze(3))
+        else:
+            step = metadata.decode_step
+            suffix_k[:, :, :, step, :].copy_(k_bw)
+            suffix_v[:, :, :, step, :].copy_(v_bw)
 
         # 1. Shared paged prefix attention across all W beams of each request (non-causal).
         key_cache = kv_cache[0]
