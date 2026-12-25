@@ -109,6 +109,19 @@ def _load_setup_module() -> _SetupModule:
             {"msgspec", "regex", "safetensors", "pyyaml"},
             {"vllm", "torch", "opencv-python-headless"},
         ),
+        (
+            "mlu",
+            {
+                "msgspec",
+                "regex",
+                "safetensors>=0.6.2",
+                "PyYAML>=6.0",
+                "numpy==2.2.6",
+                "vllm==0.36.0rc0",
+            },
+            {"msgspec", "regex", "safetensors", "pyyaml", "vllm"},
+            {"vllm-mlu", "torch", "torch-mlu", "torch-mlu-ops", "triton"},
+        ),
     ],
 )
 def test_get_install_requires_by_device(
@@ -150,7 +163,7 @@ def test_common_requirements_exclude_vllm_and_dev_tools() -> None:
 def test_device_requirements_include_common() -> None:
     load_requirements = _load_setup_module().load_requirements
     common = set(load_requirements(COMMON_FILE))
-    for device in ("cpu", "cuda", "npu", "musa"):
+    for device in ("cpu", "cuda", "npu", "musa", "mlu"):
         requirements = load_requirements(COMMON_FILE.with_name(f"{device}.txt"))
         assert common.issubset(requirements), device
 
@@ -223,7 +236,7 @@ def _assert_version(module: _SetupModule, expected: str) -> None:
     assert dict(os.environ) == before
 
 
-@pytest.mark.parametrize("device", ["cuda", "npu", "cpu", "musa"])  # type: ignore[misc]
+@pytest.mark.parametrize("device", ["cuda", "npu", "mlu", "cpu", "musa"])  # type: ignore[misc]
 def test_release_version_by_device(version_source: _SetupModule, device: str) -> None:
     version_source._cached_device = device
     suffix = "" if device == "cuda" else f"+{device}"
@@ -322,7 +335,7 @@ def test_failed_version_write_restores_override(
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "source_version", ["0.30.1", "0.30.1+cpu", "0.30.1+npu"]
+    "source_version", ["0.30.1", "0.30.1+cpu", "0.30.1+npu", "0.30.1+mlu"]
 )
 def test_sdist_version_is_authoritative_across_devices(
     version_source: _SetupModule, source_version: str
@@ -332,7 +345,7 @@ def test_sdist_version_is_authoritative_across_devices(
     (version_source.ROOT_DIR / "PKG-INFO").write_text(
         f"Metadata-Version: 2.1\nName: vllm-gr\nVersion: {source_version}\n"
     )
-    for device in ("cuda", "npu", "cpu"):
+    for device in ("cuda", "npu", "mlu", "cpu"):
         version_source._cached_device = device
         _assert_version(version_source, source_version)
 
@@ -375,6 +388,9 @@ def package_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         ("cuda", "cuda"),
         ("npu", "npu"),
         ("npu", None),
+        ("mlu", "mlu"),
+        ("mlu", None),
+        ("mlu", "cuda"),
         ("cpu", "cpu"),
         ("musa", "musa"),
         ("cpu", "cuda"),
@@ -467,7 +483,7 @@ def test_sdist_wheel_metadata(
     )
     direct = unconditional_specifiers(requirements)
     assert direct == unconditional_specifiers(expected_requirements)
-    if wheel_device in {"cuda", "npu"}:
+    if wheel_device in {"cuda", "npu", "mlu"}:
         assert direct["vllm"] == {"==0.36.0rc0"}
     else:
         assert "vllm" not in direct
@@ -475,6 +491,8 @@ def test_sdist_wheel_metadata(
         assert direct["torch"] == {"==2.14.0"}
         assert direct["torch-npu"] == {"==2.14.0"}
         assert "vllm-ascend" not in direct and "triton-ascend" not in direct
+    if wheel_device == "mlu":
+        assert "vllm-mlu" not in direct and "torch-mlu" not in direct
     if wheel_device == "musa":
         assert direct["numpy"] == {"<2"}
     assert not any(Requirement(req).name == "black" for req in requirements)
@@ -482,10 +500,10 @@ def test_sdist_wheel_metadata(
 
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.parametrize(  # type: ignore[misc]
-    ("device", "unexpected_vllm"), [("npu", False)]
+    ("device", "unexpected_vendor"), [("npu", False), ("mlu", False), ("mlu", True)]
 )
 def test_wheel_smoke_for_implicit_sdist(
-    monkeypatch: pytest.MonkeyPatch, package_source: Path, device: str, unexpected_vllm: bool
+    monkeypatch: pytest.MonkeyPatch, package_source: Path, device: str, unexpected_vendor: bool
 ) -> None:
     source = package_source
     monkeypatch.delenv("VLLM_GR_TARGET_DEVICE", raising=False)
@@ -493,9 +511,9 @@ def test_wheel_smoke_for_implicit_sdist(
     (source / "PKG-INFO").write_text(
         f"Metadata-Version: 2.1\nName: vllm-gr\nVersion: {FIXTURE_RELEASE}+{device}\n"
     )
-    if unexpected_vllm:
+    if unexpected_vendor:
         with (source / "requirements/mlu.txt").open("a", encoding="utf-8") as requirements:
-            requirements.write("\nvllm==0.34.0\n")
+            requirements.write("\nvllm-mlu==0.1.0\n")
 
     shutil.copytree(
         REPO_ROOT / "vllm_gr",
@@ -513,8 +531,6 @@ def test_wheel_smoke_for_implicit_sdist(
     )
     # Each metadata lane must exclude the parent conftest and run its own tests.
     metadata_files = [source / "tests/packaging/test_install_metadata.py"]
-    if device == "mlu":
-        metadata_files.append(source / "tests/mlu/packaging/test_mlu_wheel_requirements.py")
     for path in metadata_files:
         path.parent.mkdir(parents=True)
         path.write_text(
@@ -530,9 +546,9 @@ def test_wheel_smoke_for_implicit_sdist(
         text=True,
         timeout=60,
     )
-    if unexpected_vllm:
+    if unexpected_vendor:
         assert result.returncode == 1, result.stdout + result.stderr
-        assert "mlu wheel unexpectedly depends on vLLM" in result.stderr, (
+        assert "MLU wheel unexpectedly depends on vendor runtime vllm-mlu" in result.stderr, (
             result.stdout + result.stderr
         )
         assert not any(path.with_suffix(".ran").exists() for path in metadata_files)

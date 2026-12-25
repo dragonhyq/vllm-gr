@@ -1,0 +1,7 @@
+-r cpu.txt
+
+# Prepare native vLLM with VLLM_TARGET_DEVICE=empty on top of the Cambricon
+# PyTorch MLU container, which supplies torch, torch_mlu, and torch_mlu_ops.
+# Native MLU runs directly on upstream vLLM without vllm_mlu.
+vllm==0.36.0rc0
+packaging>=24.2

@@ -3,7 +3,7 @@
 """
 Setup script for vllm-gr with hardware-dependent installation.
 
-This setup.py routes CUDA, NPU and CPU dependencies without extras.
+This setup.py routes CUDA, NPU, MLU and CPU dependencies without extras.
 """
 
 import logging
@@ -18,7 +18,7 @@ from packaging.version import Version
 
 logger = logging.getLogger("vllm_gr.setup")
 
-_VALID_DEVICES = frozenset(("cuda", "npu", "cpu", "musa"))
+_VALID_DEVICES = frozenset(("cuda", "npu", "cpu", "musa", "mlu"))
 VLLM_GR_BASE_VERSION = "0.36.0rc0"
 ROOT_DIR = Path(__file__).resolve().parent
 _SCM_OVERRIDE = "SETUPTOOLS_SCM_PRETEND_VERSION_FOR_VLLM_GR"
@@ -123,6 +123,15 @@ def detect_target_device() -> str:
             except Exception:
                 pass
 
+        if hasattr(torch, "mlu"):
+            try:
+                if torch.mlu.is_available():
+                    logger.info("Detected MLU backend from torch")
+                    _cached_device = "mlu"
+                    return _cached_device
+            except Exception:
+                pass
+
         logger.info("No automatic accelerator target detected in torch, defaulting to CPU")
         _cached_device = "cpu"
         return _cached_device
@@ -142,6 +151,7 @@ def get_vllm_gr_version() -> str:
         - <version>+npu
         - <version>+cpu
         - <version>+musa
+        - <version>+mlu
 
     Environment variables:
         VLLM_GR_VERSION_OVERRIDE: Override version completely
