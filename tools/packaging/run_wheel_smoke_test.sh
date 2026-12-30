@@ -111,6 +111,7 @@ for module in (
     "platforms.mlu.worker",
     "platforms.mlu.model_runner",
     "platforms.mlu.attention",
+    "platforms.mlu.mlu_graph",
 ):
     if not origin.parent.joinpath(*module.split(".")).with_suffix(".py").is_file():
         raise SystemExit(f"module missing from installed wheel: {module}")

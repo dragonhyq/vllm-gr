@@ -322,6 +322,11 @@ class MLUBeamExecution:
         return lambda hidden: projection.compute_logits(hidden, stage_index)
 
     def _suffix_bank(self, batch: int, width: int, steps: int) -> PackedSuffixKV:
+        graph = getattr(self.runner, "graph_manager", None)
+        if graph is not None:
+            bank = graph.decode_bank(batch, width, steps)
+            if bank is not None:
+                return bank
         return PackedSuffixKV.from_cache(
             self.runner.kv_cache.caches, batch, width, steps, self.runner.device
         )
@@ -344,6 +349,9 @@ class MLUBeamExecution:
         batch, width = view.batch_size, view.input_width
         if self.suffix is None:
             steps = metadata.beam_params.max_tokens - 1
+            graph = getattr(runner, "graph_manager", None)
+            if graph is not None and graph.decode and steps <= graph.steps:
+                steps = graph.steps
             self.suffix = self._suffix_bank(batch, width, steps)
             self.suffix.reset()
         if (

@@ -225,9 +225,27 @@ def test_mlu_beam_decode_attention_matches_oracle(dtype_name: str) -> None:
         hist_k.append(k.reshape(B, W, Hkv, 1, D))
         hist_v.append(v.reshape(B, W, Hkv, 1, D))
 
-        meta = BeamDecodeMetadata(
-            bt, prefix_lens, cu_q, cu_kv, 180, bank.caches, decode_step=step
-        )
+        # Test both eager mode and static step_tensor/suffix_context_lens mode (MLU Graph ABI).
+        if step < 2:
+            meta = BeamDecodeMetadata(
+                bt, prefix_lens, cu_q, cu_kv, 180, bank.caches, decode_step=step
+            )
+        else:
+            step_t = torch.tensor([step], dtype=torch.long, device=device)
+            suffix_bt = torch.arange(B * W, dtype=torch.int32, device=device).unsqueeze(1)
+            suffix_lens = torch.full((B * W,), step + 1, dtype=torch.int32, device=device)
+            meta = BeamDecodeMetadata(
+                bt,
+                prefix_lens,
+                cu_q,
+                cu_kv,
+                180,
+                bank.caches,
+                decode_step=step,
+                step_tensor=step_t,
+                suffix_block_table=suffix_bt,
+                suffix_context_lens=suffix_lens,
+            )
         out = impl.forward(
             layer,
             q,
