@@ -155,8 +155,10 @@ class MLUPlatform(Platform):
                 )
         else:
             cache.block_size = 128
-        if vllm_config.scheduler_config.enable_chunked_prefill:
-            raise ValueError("MLU V2 requires complete Prefill")
+        scheduler = vllm_config.scheduler_config
+        if getattr(scheduler, "async_scheduling", False):
+            # Ordinary MLU serving is synchronous; Beam async scheduling is added later.
+            scheduler.async_scheduling = False
         compilation = vllm_config.compilation_config
         if compilation.mode != CompilationMode.NONE:
             raise ValueError("MLU currently supports CompilationMode.NONE only")

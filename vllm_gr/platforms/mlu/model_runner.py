@@ -14,12 +14,15 @@ import torch
 
 from .input_batch import EagerInputBatch, RequestState, prepare_input_batch
 from .kv_cache import PagedKVCache
+from .sampler import OrdinaryRequestState, make_request_state, sample_ordinary_batch
 
 if TYPE_CHECKING:
     from torch.nn import Module
     from vllm.config import ModelConfig, VllmConfig
-    from vllm.v1.core.sched.output import SchedulerOutput
+    from vllm.sequence import IntermediateTensors
+    from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
+    from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 
     from .attention import MLUAttentionMetadata
 
@@ -28,6 +31,7 @@ LogitsProjection = Callable[[torch.Tensor], torch.Tensor]
 PrefixTablePreparer = Callable[
     [tuple[str, ...], tuple[tuple[int, ...], ...], torch.Tensor], None
 ]
+_PendingOrdinaryBatch = tuple[tuple[str, ...], tuple[str, ...], torch.Tensor | None]
 
 
 @dataclass(frozen=True)
@@ -46,11 +50,16 @@ class MLUModelRunner:
         self.model_memory_usage = 0
         self.kv_cache: PagedKVCache | None = None
         self.requests: dict[str, RequestState] = {}
+        self._ordinary_reqs: dict[str, OrdinaryRequestState] = {}
+        self._pending_ordinary: _PendingOrdinaryBatch | None = None
         self._weights_valid = False
         self._registered_layers: dict[str, Any] = {}
         self._gr_ready = False
         self._gr_loaded_config: Any = None
         self._gr_attention_layers: tuple[Any, ...] = ()
+
+    def gr_graph_status(self) -> dict[str, Any]:
+        return {"captured": [], "fallback": {}}
 
     @property
     def model_config(self) -> ModelConfig:
@@ -118,13 +127,9 @@ class MLUModelRunner:
             )
         self.model_memory_usage = profile.consumed_memory
         if "vllm_gr" in (self.vllm_config.additional_config or {}):
-            from vllm_gr.config import GRAttentionBackend, GRConfig
+            from vllm_gr.v1.worker.runner import initialize_gr_attention
 
-            gr = GRConfig.from_vllm_config(self.vllm_config)
-            if gr.attention_backend is GRAttentionBackend.CUSTOM:
-                from vllm_gr.v1.worker.runner import initialize_gr_attention
-
-                initialize_gr_attention(self)
+            initialize_gr_attention(self)
         self._weights_valid = True
 
     @torch.inference_mode()
@@ -145,6 +150,8 @@ class MLUModelRunner:
         )
         self.synchronize()
         self.requests.clear()
+        self._ordinary_reqs.clear()
+        self._pending_ordinary = None
         self._weights_valid = True
 
     def get_model(self) -> Module:
@@ -337,6 +344,125 @@ class MLUModelRunner:
         self.requests = states
         return EagerStepOutput(req_ids, logits)
 
+    def execute_model(
+        self,
+        scheduler_output: SchedulerOutput,
+        intermediate_tensors: IntermediateTensors | None = None,
+    ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
+        """Execute an ordinary LLM prefill/decode step and defer sampling to sample_tokens()."""
+        from vllm.v1.outputs import ModelRunnerOutput
+
+        from vllm_gr.v1.beam.dispatch import GR_RETIRE_OUTPUT_ATTR, GR_STAGE_OUTPUT_ATTR
+
+        from .attention import MLUMetadataBuilder
+
+        if not self._weights_valid:
+            raise RuntimeError("Model weights are invalid; a complete model load is required")
+        if intermediate_tensors is not None:
+            raise NotImplementedError("Single-rank MLU V2 does not support pipeline parallelism")
+        if (
+            getattr(scheduler_output, GR_STAGE_OUTPUT_ATTR, None)
+            or getattr(scheduler_output, GR_RETIRE_OUTPUT_ATTR, None) is not None
+        ):
+            raise NotImplementedError("Native MLU GR Beam execution is not enabled yet")
+        if self._pending_ordinary is not None:
+            raise RuntimeError("sample_tokens() must consume the preceding execute_model() step")
+
+        cache = self.kv_cache
+        if cache is None:
+            raise RuntimeError("MLU KV cache has not been initialized")
+
+        next_ordinary_reqs = dict(self._ordinary_reqs)
+        for req_id in scheduler_output.finished_req_ids:
+            next_ordinary_reqs.pop(req_id, None)
+        for req_id in getattr(scheduler_output, "preempted_req_ids", None) or ():
+            next_ordinary_reqs.pop(req_id, None)
+
+        if scheduler_output.total_num_scheduled_tokens == 0:
+            for req_id in scheduler_output.finished_req_ids:
+                self.requests.pop(req_id, None)
+            for req_id in getattr(scheduler_output, "preempted_req_ids", None) or ():
+                self.requests.pop(req_id, None)
+            self._ordinary_reqs = next_ordinary_reqs
+            cache.apply_scheduler_updates(scheduler_output)
+            return ModelRunnerOutput(req_ids=[])
+
+        for req in scheduler_output.scheduled_new_reqs:
+            if req.sampling_params is None:
+                raise NotImplementedError(
+                    "Native MLU ordinary serving requires sampling_params on every new request"
+                )
+            prompt_ids = tuple(req.prompt_token_ids or ())
+            prefill_ids = tuple(req.prefill_token_ids or ())
+            next_ordinary_reqs[req.req_id] = make_request_state(
+                req.sampling_params, prompt_ids, prefill_ids, self.device
+            )
+
+        decode_token_ids = {
+            req_id: state.last_token_id
+            for req_id, state in next_ordinary_reqs.items()
+            if state.last_token_id is not None
+        }
+        states, batch = self.prepare_inputs(scheduler_output, decode_token_ids=decode_token_ids)
+        cache.apply_scheduler_updates(scheduler_output)
+
+        max_blocks = max(map(len, batch.block_tables))
+        block_table = torch.tensor(
+            [row + (0,) * (max_blocks - len(row)) for row in batch.block_tables],
+            dtype=torch.int32,
+            device=self.device,
+        )
+        slots = torch.tensor(batch.slot_mapping, dtype=torch.int32, device=self.device)
+        metadata = MLUMetadataBuilder.build_native(
+            batch.query_start_loc, batch.seq_lens, block_table, slots, self.device
+        )
+
+        logits: torch.Tensor | None
+        if batch.sample_logits_indices:
+            logits = self._forward(
+                batch.token_ids,
+                batch.positions,
+                batch.sample_logits_indices,
+                metadata,
+            )
+        else:
+            # Every request in this step is mid-chunked-prefill; populate KV cache only.
+            input_ids = torch.tensor(batch.token_ids, dtype=torch.long, device=self.device)
+            position_ids = torch.tensor(batch.positions, dtype=torch.long, device=self.device)
+            self._forward_hidden(input_ids, position_ids, metadata)
+            logits = None
+
+        self.requests = states
+        self._ordinary_reqs = next_ordinary_reqs
+        self._pending_ordinary = (batch.req_ids, batch.sample_req_ids, logits)
+        return None
+
+    def sample_tokens(
+        self,
+        grammar_output: GrammarOutput | None = None,
+    ) -> ModelRunnerOutput:
+        """Sample next tokens for the preceding ordinary execute_model() step."""
+        from vllm.v1.outputs import ModelRunnerOutput
+
+        pending = self._pending_ordinary
+        if pending is None:
+            raise RuntimeError("sample_tokens() called without a preceding execute_model() step")
+        self._pending_ordinary = None
+        if grammar_output is not None:
+            raise NotImplementedError(
+                "Native MLU ordinary serving does not support structured outputs"
+            )
+        all_req_ids, sample_req_ids, logits = pending
+        req_states = [self._ordinary_reqs[req_id] for req_id in sample_req_ids]
+        sampled_token_ids, logprobs = sample_ordinary_batch(
+            logits, req_states, all_req_ids, sample_req_ids
+        )
+        return ModelRunnerOutput(
+            req_ids=list(all_req_ids),
+            sampled_token_ids=sampled_token_ids,
+            logprobs=logprobs,
+        )
+
     def profile_run(self) -> None:
         """Profile non-KV memory on a maximum-budget synthetic forward pass."""
         config = self.vllm_config
@@ -384,6 +510,8 @@ class MLUModelRunner:
         with ExitStack() as cleanup:
             cleanup.callback(setattr, self, "model", None)
             cleanup.callback(self.requests.clear)
+            cleanup.callback(self._ordinary_reqs.clear)
+            cleanup.callback(setattr, self, "_pending_ordinary", None)
             cleanup.callback(self._release_layer_registrations)
             if self.kv_cache is not None:
                 cleanup.callback(setattr, self, "kv_cache", None)

@@ -17,6 +17,7 @@ class RequestState:
     prompt_len: int
     computed_tokens: int
     block_ids: tuple[int, ...]
+    prefill_token_ids: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -29,6 +30,8 @@ class EagerInputBatch:
     block_tables: tuple[tuple[int, ...], ...]
     slot_mapping: tuple[int, ...]
     logits_indices: tuple[int, ...]
+    sample_req_ids: tuple[str, ...] = ()
+    sample_logits_indices: tuple[int, ...] = ()
 
 
 def _single_group(block_ids: tuple[list[int], ...]) -> tuple[int, ...]:
@@ -54,6 +57,8 @@ def prepare_input_batch(
     states = dict(requests)
     for req_id in output.finished_req_ids:
         states.pop(req_id, None)
+    for req_id in getattr(output, "preempted_req_ids", None) or ():
+        states.pop(req_id, None)
 
     scheduled = output.num_scheduled_tokens
     step_tokens: dict[str, tuple[int, ...]] = {}
@@ -67,31 +72,42 @@ def prepare_input_batch(
         if (
             request.replay_start != 0
             or request.prompt_token_ids is None
-            or len(prompt) != len(request.prompt_token_ids)
+            or len(prompt) < len(request.prompt_token_ids)
         ):
-            raise NotImplementedError("MLU V2 does not support replayed or preempted requests")
+            raise NotImplementedError("MLU V2 does not support SWA replay requests")
         start = request.num_computed_tokens
         count = scheduled[req_id]
-        if not 0 <= start < len(prompt) or count != len(prompt) - start:
-            raise ValueError("MLU V2 requires a complete uncached prompt suffix")
+        if not 0 <= start < len(prompt) or not 1 <= count <= len(prompt) - start:
+            raise ValueError("MLU V2 received invalid prefill chunk bounds")
         blocks = _single_group(request.block_ids)
-        states[req_id] = RequestState(len(prompt), start, blocks)
-        step_tokens[req_id] = prompt[start:]
+        remaining_prefill = prompt if start + count < len(prompt) else ()
+        states[req_id] = RequestState(len(prompt), start, blocks, remaining_prefill)
+        step_tokens[req_id] = prompt[start : start + count]
 
     cached = output.scheduled_cached_reqs
     for i, req_id in enumerate(cached.req_ids):
         previous = states[req_id]
         start = cached.num_computed_tokens[i]
-        if start != previous.computed_tokens or start < previous.prompt_len:
-            raise ValueError("Native request progress disagrees with the eager runner")
-        if scheduled[req_id] != 1:
-            raise NotImplementedError("MLU V2 Decode requires one token per request")
+        count = scheduled[req_id]
         allocated = cached.new_block_ids[i]
         blocks = previous.block_ids
         if allocated is not None:
             blocks += _single_group(allocated)
-        states[req_id] = RequestState(previous.prompt_len, start, blocks)
-        step_tokens[req_id] = (decode_token_ids[req_id],)
+        if start < previous.prompt_len:
+            if start != previous.computed_tokens or not 1 <= count <= previous.prompt_len - start:
+                raise ValueError("Native chunked prefill progress disagrees with the eager runner")
+            remaining_prefill = (
+                previous.prefill_token_ids if start + count < previous.prompt_len else ()
+            )
+            states[req_id] = RequestState(previous.prompt_len, start, blocks, remaining_prefill)
+            step_tokens[req_id] = previous.prefill_token_ids[start : start + count]
+        else:
+            if start != previous.computed_tokens:
+                raise ValueError("Native request progress disagrees with the eager runner")
+            if count != 1:
+                raise NotImplementedError("MLU V2 Decode requires one token per request")
+            states[req_id] = RequestState(previous.prompt_len, start, blocks)
+            step_tokens[req_id] = (decode_token_ids[req_id],)
 
     if step_tokens.keys() != scheduled.keys():
         raise ValueError("Native schedule and request updates disagree")
@@ -102,6 +118,8 @@ def prepare_input_batch(
     seq_lens: list[int] = []
     tables: list[tuple[int, ...]] = []
     query_starts = [0]
+    sample_req_ids: list[str] = []
+    sample_logits_indices: list[int] = []
     for req_id in scheduled:
         state = states[req_id]
         tokens = step_tokens[req_id]
@@ -121,7 +139,15 @@ def prepare_input_batch(
         seq_lens.append(end)
         tables.append(table)
         query_starts.append(len(token_ids))
-        states[req_id] = RequestState(state.prompt_len, end, state.block_ids)
+        if end >= state.prompt_len:
+            sample_req_ids.append(req_id)
+            sample_logits_indices.append(len(token_ids) - 1)
+        states[req_id] = RequestState(
+            state.prompt_len,
+            end,
+            state.block_ids,
+            state.prefill_token_ids if end < state.prompt_len else (),
+        )
 
     if len(token_ids) != output.total_num_scheduled_tokens:
         raise ValueError("Native scheduled token count disagrees with the input batch")
@@ -134,4 +160,6 @@ def prepare_input_batch(
         block_tables=tuple(tables),
         slot_mapping=tuple(slots),
         logits_indices=tuple(end - 1 for end in query_starts[1:]),
+        sample_req_ids=tuple(sample_req_ids),
+        sample_logits_indices=tuple(sample_logits_indices),
     )

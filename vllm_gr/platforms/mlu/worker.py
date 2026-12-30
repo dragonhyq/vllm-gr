@@ -233,13 +233,13 @@ class MLUWorker(WorkerBase):
         scheduler_output: SchedulerOutput,
         intermediate_tensors: IntermediateTensors | None = None,
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
-        raise NotImplementedError("Native MLU GR Beam execution is not enabled yet")
+        return self._require_runner().execute_model(scheduler_output, intermediate_tensors)
 
     def sample_tokens(
         self,
         grammar_output: GrammarOutput | None = None,
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
-        raise NotImplementedError("Native MLU GR Beam execution is not enabled yet")
+        return self._require_runner().sample_tokens(grammar_output)
 
     def shutdown(self) -> None:
         try:

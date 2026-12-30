@@ -29,7 +29,11 @@ class MLUGRPlatform(GRPlatform, MLUPlatform):
         return "vllm_gr.platforms.mlu.worker.MLUWorker"
 
     def check_and_update_gr_config(self, config: VllmConfig) -> None:
+        from vllm_gr.config import GRConfig
+
         require_v2_model_runner(config)
+        if GRConfig.from_vllm_config(config).beam_max_width is not None:
+            raise NotImplementedError("Native MLU GR Beam execution is not enabled yet")
 
     def check_environment(self) -> dict[str, str]:
         return check_runtime()
