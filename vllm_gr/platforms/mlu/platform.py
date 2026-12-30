@@ -138,7 +138,8 @@ class MLUPlatform(Platform):
         require_v2_model_runner(vllm_config)
         parallel = vllm_config.parallel_config
         require_single_rank(parallel)
-        if parallel.worker_cls == "auto":
+        auto_worker = parallel.worker_cls == "auto"
+        if auto_worker:
             parallel.worker_cls = "vllm_gr.platforms.mlu.worker.MLUWorker"
         elif isinstance(parallel.worker_cls, str) and parallel.worker_cls.startswith(
             ("vllm_mlu.", "vllm_gr.v1.worker.mlu.", "vllm_gr_mlu.")
@@ -156,8 +157,9 @@ class MLUPlatform(Platform):
         else:
             cache.block_size = 128
         scheduler = vllm_config.scheduler_config
-        if getattr(scheduler, "async_scheduling", False):
-            # Ordinary MLU serving is synchronous; Beam async scheduling is added later.
+        if auto_worker and getattr(scheduler, "async_scheduling", False):
+            # Ordinary MLU serving is synchronous; GR Beam sets worker_cls
+            # before native config creation and keeps async_scheduling=True.
             scheduler.async_scheduling = False
         compilation = vllm_config.compilation_config
         if compilation.mode != CompilationMode.NONE:

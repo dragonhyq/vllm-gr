@@ -375,19 +375,26 @@ def test_unsupported_ordinary_features_and_gr_config_gates() -> None:
     assert cfg.scheduler_config.enable_chunked_prefill is True
     assert cfg.scheduler_config.async_scheduling is False
 
-    # MLUGRPlatform allows beam_max_width=None and fails fast when beam_max_width is set.
+    # MLUGRPlatform allows beam_max_width=None (disabling async_scheduling) and
+    # allows beam_max_width=8 (preserving async_scheduling for GR Beam).
     from vllm_gr.config import GRConfig, write_canonical_gr_config
 
     gr_platform = MLUGRPlatform()
+    assert gr_platform.requires_beam_only is False
     cfg.additional_config = {}
+    cfg.scheduler_config.async_scheduling = True
     write_canonical_gr_config(cfg, GRConfig(beam_max_width=None))
     gr_platform.check_and_update_gr_config(cfg)
+    assert cfg.scheduler_config.async_scheduling is False
 
+    cfg.scheduler_config.async_scheduling = True
     write_canonical_gr_config(cfg, GRConfig(beam_max_width=8))
-    with pytest.raises(NotImplementedError, match="GR Beam execution is not enabled yet"):
-        gr_platform.check_and_update_gr_config(cfg)
+    gr_platform.check_and_update_gr_config(cfg)
+    assert cfg.scheduler_config.async_scheduling is True
 
     # Runner reports graph status required by worker_backend_readiness.
-    assert runner.gr_graph_status() == {"captured": [], "fallback": {}}
+    graph_status = runner.gr_graph_status()
+    assert graph_status["captured"] == []
+    assert graph_status["fallback"] == {}
     with patch.object(runner, "_gr_ready", True):
         assert getattr(runner, "_gr_ready") is True
