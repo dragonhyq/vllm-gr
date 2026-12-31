@@ -5,8 +5,8 @@ import pytest
 
 pytest_plugins = ("tests.level_plugin",)
 
-# The independent NPU suite has its own runtime, fixtures and pytest entry.
-collect_ignore = ["ascend"]
+# The independent NPU and native MLU suites have their own runtimes and pytest entries.
+collect_ignore = ["ascend", "mlu_native"]
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:

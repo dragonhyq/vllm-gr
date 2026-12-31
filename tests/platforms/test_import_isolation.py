@@ -86,6 +86,9 @@ for module_name in (
     "vllm_ascend_native.runtime.runtime",
     "vllm_ascend_native.attention.kv_cache",
     "vllm_ascend_native.worker.model_runner",
+    "vllm_mlu_native.runtime.runtime",
+    "vllm_mlu_native.attention.kv_cache",
+    "vllm_mlu_native.worker.model_runner",
 ):
     assert module_name not in sys.modules, module_name
 
@@ -216,6 +219,9 @@ blocked = (
     "vllm_ascend_native.runtime.spawn_patch",
     "vllm_ascend_native.attention.kv_cache",
     "vllm_ascend_native.worker.model_runner",
+    "vllm_mlu_native.runtime.runtime",
+    "vllm_mlu_native.attention.kv_cache",
+    "vllm_mlu_native.worker.model_runner",
     "vllm_gr.platforms.mlu.platform",
     "vllm_gr.platforms.mlu.config_patch",
     "vllm_gr.v1.worker.mlu.worker",
@@ -350,6 +356,8 @@ from unittest.mock import Mock
 blocked_packages = (
     "vllm_ascend_native.worker.worker",
     "vllm_ascend_native.worker.model_runner",
+    "vllm_mlu_native.worker.worker",
+    "vllm_mlu_native.worker.model_runner",
 )
 
 def forbidden(name):
@@ -453,6 +461,7 @@ unexpected = [
     if name.startswith((
         "vllm_gr.v1.worker.cuda.", "vllm_gr.platforms.npu.",
         "vllm_gr.v1.worker.mlu.", "vllm_gr.platforms.mlu",
+        "vllm_ascend_native.", "vllm_mlu_native.",
     ))
     or name.partition(".")[0] in ("torch_npu", "torch_mlu", "vllm_mlu")
 ]

@@ -39,7 +39,7 @@ TRITON_KERNELS = {
 
 def violation(module: str, name: str, path: str) -> str | None:
     root = module.partition(".")[0]
-    if root == "vllm_gr" and path.startswith("vllm_ascend_native/"):
+    if root == "vllm_gr" and path.startswith(("vllm_ascend_native/", "vllm_mlu_native/")):
         return "Pass GR policy through the native execution interfaces."
     if root == "base64":
         return "Use pybase64 for runtime encoding and decoding."
@@ -58,7 +58,7 @@ def check_file(path: Path) -> list[str]:
     if path.suffix != ".py" or not path.is_relative_to(repo):
         return []
     relative = path.relative_to(repo).as_posix()
-    if not relative.startswith(("vllm_gr/", "vllm_ascend_native/")):
+    if not relative.startswith(("vllm_gr/", "vllm_ascend_native/", "vllm_mlu_native/")):
         return []
     try:
         tree = ast.parse(path.read_bytes(), filename=str(path))
