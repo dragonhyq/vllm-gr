@@ -89,18 +89,11 @@ def npu_platform_plugin() -> str | None:
 def mlu_platform_plugin() -> str | None:
     from vllm.platforms import current_platform
 
-    if current_platform.device_type != "mlu":
-        return None
-    cls = type(current_platform)
-    if any(
-        (base.__module__, base.__qualname__) == ("vllm_mlu_native.platform", "MLUPlatform")
-        for base in cls.__mro__
+    if current_platform.device_type == "mlu" and any(
+        (cls.__module__, cls.__qualname__) == ("vllm_mlu_native.platform", "MLUPlatform")
+        for cls in type(current_platform).__mro__
     ):
         return "vllm_gr.platforms.mlu.gr.platform.MLUGRPlatform"
-    # The built-in legacy GR platform extends the exact vendor class. A
-    # third-party subclass must supply its own GR integration.
-    if (cls.__module__, cls.__qualname__) == ("vllm_mlu.platforms.mlu", "MLUPlatform"):
-        return "vllm_gr.platforms.mlu.platform.MLUGRPlatform"
     return None
 
 

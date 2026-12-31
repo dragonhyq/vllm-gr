@@ -108,7 +108,8 @@ def test_onerec_mlu_graph_parity_reload_and_autodiscovery(
     model_path = os.environ.get("ONEREC_MODEL")
     if not model_path or not Path(model_path).is_dir():
         pytest.skip("Set ONEREC_MODEL to a local OneRec-1.7B checkpoint")
-    monkeypatch.setenv("VLLM_PLUGINS", "vllm_gr_mlu")
+    # Native MLU must auto-discover without setting VLLM_PLUGINS.
+    monkeypatch.delenv("VLLM_PLUGINS", raising=False)
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     monkeypatch.setenv("TRANSFORMERS_OFFLINE", "1")

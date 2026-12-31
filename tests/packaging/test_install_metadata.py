@@ -111,9 +111,16 @@ def _load_setup_module() -> _SetupModule:
         ),
         (
             "mlu",
-            {"msgspec", "regex", "safetensors>=0.6.2", "PyYAML>=6.0", "numpy==2.2.6"},
-            {"msgspec", "regex", "safetensors", "pyyaml"},
-            {"vllm"},
+            {
+                "msgspec",
+                "regex",
+                "safetensors>=0.6.2",
+                "PyYAML>=6.0",
+                "numpy==2.2.6",
+                "vllm==0.36.0",
+            },
+            {"msgspec", "regex", "safetensors", "pyyaml", "vllm"},
+            {"vllm-mlu", "torch", "torch-mlu", "torch-mlu-ops", "triton"},
         ),
     ],
 )
@@ -138,8 +145,7 @@ def test_get_install_requires_by_device(
     assert expected_subset.issubset(requirements)
     assert expected_packages.issubset(package_names)
     assert package_names.isdisjoint(excluded_packages)
-    pandas_pin = _requirement_line(device, "pandas") if device == "mlu" else "pandas>=3.0.0"
-    assert {req for req in requirements if Requirement(req).name == "pandas"} == {pandas_pin}
+    assert {req for req in requirements if Requirement(req).name == "pandas"} == {"pandas>=3.0.0"}
     if "vllm" in expected_packages:
         assert f"vllm=={gr_setup.VLLM_GR_BASE_VERSION}" in requirements
 
@@ -496,9 +502,7 @@ def test_sdist_wheel_metadata(
     )
     direct = unconditional_specifiers(requirements)
     assert direct == unconditional_specifiers(expected_requirements)
-    if wheel_device == "mlu":
-        assert direct["pandas"] == {"==2.3.3"}
-    if wheel_device in {"cuda", "npu"}:
+    if wheel_device in {"cuda", "npu", "mlu"}:
         assert direct["vllm"] == {"==0.36.0"}
     else:
         assert "vllm" not in direct
@@ -506,6 +510,8 @@ def test_sdist_wheel_metadata(
         assert direct["torch"] == {"==2.14.0"}
         assert direct["torch-npu"] == {"==2.14.0"}
         assert "vllm-ascend" not in direct and "triton-ascend" not in direct
+    if wheel_device == "mlu":
+        assert "vllm-mlu" not in direct and "torch-mlu" not in direct
     if wheel_device == "musa":
         assert direct["numpy"] == {"<2"}
     assert not any(Requirement(req).name == "black" for req in requirements)
@@ -527,10 +533,10 @@ def _prepare_wheel_smoke_source(source: Path) -> None:
 
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.parametrize(  # type: ignore[misc]
-    ("device", "unexpected_vllm"), [("mlu", False), ("mlu", True), ("npu", False)]
+    ("device", "unexpected_vendor"), [("npu", False), ("mlu", False), ("mlu", True)]
 )
 def test_wheel_smoke_for_implicit_sdist(
-    monkeypatch: pytest.MonkeyPatch, package_source: Path, device: str, unexpected_vllm: bool
+    monkeypatch: pytest.MonkeyPatch, package_source: Path, device: str, unexpected_vendor: bool
 ) -> None:
     source = package_source
     monkeypatch.delenv("VLLM_GR_TARGET_DEVICE", raising=False)
@@ -538,9 +544,9 @@ def test_wheel_smoke_for_implicit_sdist(
     (source / "PKG-INFO").write_text(
         f"Metadata-Version: 2.1\nName: vllm-gr\nVersion: {FIXTURE_RELEASE}+{device}\n"
     )
-    if unexpected_vllm:
+    if unexpected_vendor:
         with (source / "requirements/mlu.txt").open("a", encoding="utf-8") as requirements:
-            requirements.write("\nvllm==0.34.0\n")
+            requirements.write("\nvllm-mlu==0.1.0\n")
 
     _prepare_wheel_smoke_source(source)
     # Build real artifacts with the test environment's build deps and no network.
@@ -550,8 +556,6 @@ def test_wheel_smoke_for_implicit_sdist(
     )
     # Each metadata lane must exclude the parent conftest and run its own tests.
     metadata_files = [source / "tests/packaging/test_install_metadata.py"]
-    if device == "mlu":
-        metadata_files.append(source / "tests/mlu/packaging/test_mlu_wheel_requirements.py")
     for path in metadata_files:
         path.parent.mkdir(parents=True)
         path.write_text(
@@ -567,9 +571,9 @@ def test_wheel_smoke_for_implicit_sdist(
         text=True,
         timeout=60,
     )
-    if unexpected_vllm:
+    if unexpected_vendor:
         assert result.returncode == 1, result.stdout + result.stderr
-        assert "mlu wheel unexpectedly depends on vLLM" in result.stderr, (
+        assert "MLU wheel unexpectedly depends on vendor runtime vllm-mlu" in result.stderr, (
             result.stdout + result.stderr
         )
         assert not any(path.with_suffix(".ran").exists() for path in metadata_files)
