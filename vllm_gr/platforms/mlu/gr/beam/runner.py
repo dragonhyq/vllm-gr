@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
 
     from vllm_gr.config import GRConfig
+    from vllm_gr.constraints.versioned_table import VersionedConstraintTable
     from vllm_mlu_native.worker.model_runner import MLUModelRunner
 
 
@@ -63,7 +64,7 @@ class MLUBeamExecution:
         runner: MLUModelRunner,
         gr_config: GRConfig,
         options: Mapping[str, Any],
-        constraint_backend: MLUConstraintBackend | None = None,
+        constraint_backend: MLUConstraintBackend | VersionedConstraintTable | None = None,
         tokenizer: Any = None,
         *,
         sid_token_ids: tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]] | None = None,
@@ -87,7 +88,12 @@ class MLUBeamExecution:
             else:
                 raise ValueError("SID stage vocabulary requires the model tokenizer")
         if constraint_backend is not None:
-            prepare_constraint_backend(runner, constraint_backend, stage_lm_head=self.stage_lm_head)
+            from vllm_gr.constraints.versioned_table import VersionedConstraintTable
+
+            if not isinstance(constraint_backend, VersionedConstraintTable):
+                prepare_constraint_backend(
+                    runner, constraint_backend, stage_lm_head=self.stage_lm_head
+                )
         elif self.stage_lm_head:
             if self.sid_vocab is None:
                 raise ValueError("Stage LM Head needs an available stage vocabulary")
@@ -114,11 +120,38 @@ class MLUBeamExecution:
         self.request_ids: tuple[str, ...] = ()
         self.last_retirement: GRRetireMetadata | None = None
         self._failed = False
+        self._active_version: int | None = None
         self._active_backend: MLUConstraintBackend | None = None
         self._terminal_pending: MLUAsyncBeamOutput | None = None
         self._terminal_copy_stream: Any = None
         self._terminal_host_buffer: torch.Tensor | None = None
         self._terminal_source: torch.Tensor | None = None
+
+    def assert_drained(self) -> None:
+        if (
+            self.session is not None
+            or self.pending is not None
+            or self._terminal_pending is not None
+        ):
+            raise RuntimeError("Weight reload requires a drained GR session")
+
+    def refresh_projection_weights(self) -> None:
+        """Rebuild derived LM-head rows for every retained table after reload."""
+        from vllm_gr.constraints.versioned_table import VersionedConstraintTable
+
+        self.assert_drained()
+        if not self.stage_lm_head:
+            return
+        if isinstance(self.constraint_backend, VersionedConstraintTable):
+            for backend in self.constraint_backend.tables.values():
+                prepare_constraint_backend(self.runner, backend, stage_lm_head=True)
+        elif self.constraint_backend is not None:
+            prepare_constraint_backend(self.runner, self.constraint_backend, stage_lm_head=True)
+        elif self.sid_vocab is not None:
+            projection = StageProjection.from_model(self.runner.get_model(), self.sid_vocab)
+            if self.projection is not None:
+                self.projection.close()
+            self.projection = projection
 
     def suffix_memory_bytes(self) -> int:
         """Budget the active suffix plus a second bank during parent reorder."""
@@ -137,6 +170,8 @@ class MLUBeamExecution:
         )
 
     def execute(self, frame: SchedulerOutput) -> None:
+        from vllm_gr.constraints.versioned_table import VersionedConstraintTable
+
         if self._failed:
             raise RuntimeError("Failed GR stage requires retirement")
         if self._terminal_pending is not None:
@@ -154,7 +189,10 @@ class MLUBeamExecution:
             if metadata.kind is GRStageKind.PREFILL:
                 if metadata.session_init is None:
                     raise ValueError("GR Prefill requires session_init")
-                self._active_backend = self.constraint_backend
+                if isinstance(self.constraint_backend, VersionedConstraintTable):
+                    self._active_version, self._active_backend = self.constraint_backend.acquire()
+                else:
+                    self._active_backend = self.constraint_backend
                 self.trie_ids = tuple(item.trie_id for item in metadata.session_init.items)
                 self._prepare_session_inputs(metadata, view)
                 result = self.runner.execute_step(
@@ -242,6 +280,11 @@ class MLUBeamExecution:
         return lambda hidden: projection.compute_logits(hidden, stage_index)
 
     def _suffix_bank(self, batch: int, width: int, steps: int) -> PackedSuffixKV:
+        graph = getattr(self.runner, "graph_manager", None)
+        if graph is not None:
+            bank = graph.decode_bank(batch, width, steps)
+            if bank is not None:
+                return bank
         assert self.runner.kv_cache is not None
         return PackedSuffixKV.from_cache(
             self.runner.kv_cache.caches, batch, width, steps, self.runner.device
@@ -266,6 +309,9 @@ class MLUBeamExecution:
         batch, width = view.batch_size, view.input_width
         if self.suffix is None:
             steps = metadata.beam_params.max_tokens - 1
+            graph = getattr(runner, "graph_manager", None)
+            if graph is not None and graph.decode and steps <= graph.steps:
+                steps = graph.steps
             self.suffix = self._suffix_bank(batch, width, steps)
             self.suffix.reset()
         if (
@@ -479,7 +525,10 @@ class MLUBeamExecution:
         self._prompt_block_rows = ()
         self._decode_block_table = None
         self.trie_ids = ()
+        version, self._active_version = self._active_version, None
         self._active_backend = None
+        if version is not None and self.constraint_backend is not None:
+            self.constraint_backend.release(version)
 
     def retire(self, frame: SchedulerOutput) -> ModelRunnerOutput:
         metadata = getattr(frame, GR_RETIRE_OUTPUT_ATTR)

@@ -90,5 +90,11 @@ class MLUGRWorker(MLUWorker):
 
             fence_attention_selection_cache()
 
+    def reload_trie(self, path: str, version: str) -> dict[str, Any]:
+        from vllm_gr.v1.worker.hot_update import reload_trie
+
+        self._require_runner()
+        return reload_trie(self, path, version)
+
     def get_gr_beam_graph_runtime_stats(self) -> dict[str, Any]:
         return self._require_runner().gr_graph_status()
