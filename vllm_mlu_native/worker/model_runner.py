@@ -5,10 +5,11 @@
 from __future__ import annotations
 
 import gc
-from collections.abc import Mapping
+from abc import abstractmethod
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 import torch
 
@@ -21,13 +22,50 @@ if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
 
-    from ..attention.backend import MLUAttentionMetadata
+    from ..attention.backend import BeamDecodeMetadata, MLUAttentionMetadata
+
+
+LogitsProjection = Callable[[torch.Tensor], torch.Tensor]
+PrefixTablePreparer = Callable[
+    [tuple[str, ...], tuple[tuple[int, ...], ...], torch.Tensor], None
+]
 
 
 @dataclass(frozen=True)
 class EagerStepOutput:
     req_ids: tuple[str, ...]
     logits: torch.Tensor | None
+
+
+class ConstraintProvider(Protocol):
+    """Integration callbacks. The runner owns the allocated resources."""
+
+    def initialize_beam(self, runner, settings, options, *, output_handler, sid_token_ids): ...
+    def close_attention(self, runner): ...
+
+
+class BeamSession(Protocol):
+    @property
+    def session(self) -> object | None: ...
+    def suffix_memory_bytes(self) -> int: ...
+    def close(self) -> None: ...
+
+
+class ConstraintResource(Protocol):
+    def close(self) -> None: ...
+
+
+class StageAdapter(Protocol):
+    """Optional scheduler integration for a single native runner."""
+
+    @abstractmethod
+    def initialize(self, runner: MLUModelRunner) -> None: ...
+    @abstractmethod
+    def execute_model(self, runner: MLUModelRunner, scheduler_output): ...
+    @abstractmethod
+    def sample_tokens(self, runner: MLUModelRunner, grammar_output): ...
+    @abstractmethod
+    def graph_status(self, runner: MLUModelRunner): ...
 
 
 class MLUModelRunner:
@@ -38,17 +76,24 @@ class MLUModelRunner:
         vllm_config: VllmConfig,
         device: torch.device,
         *,
+        stage_adapter: StageAdapter | None = None,
+        beam_provider: ConstraintProvider | None = None,
         unquantized_moe: bool | None = None,
     ) -> None:
         self.vllm_config = vllm_config
         self.device = device
+        self.stage_adapter = stage_adapter
+        self.beam_provider = beam_provider
         self.unquantized_moe = unquantized_moe
         self.model: Module | None = None
         self.model_memory_usage = 0
         self.kv_cache: PagedKVCache | None = None
         self.requests: dict[str, RequestState] = {}
+        self.beam_execution: BeamSession | None = None
+        self.constraint_backend: ConstraintResource | None = None
         self._weights_valid = False
         self._registered_layers: dict[str, Any] = {}
+        self._gr_ready = False
 
     @property
     def model_config(self) -> ModelConfig:
@@ -121,6 +166,26 @@ class MLUModelRunner:
             )
         self.model_memory_usage = profile.consumed_memory
         self._weights_valid = True
+        if self.stage_adapter is not None:
+            self.stage_adapter.initialize(self)
+
+    def initialize_beam(
+        self,
+        settings: Any,
+        options: Mapping[str, Any],
+        *,
+        output_handler: Any,
+        sid_token_ids: Any = None,
+    ) -> None:
+        if self.beam_provider is None:
+            raise RuntimeError("MLU Beam initialization requires a beam provider")
+        self.beam_provider.initialize_beam(
+            self,
+            settings,
+            options,
+            output_handler=output_handler,
+            sid_token_ids=sid_token_ids,
+        )
 
     def get_model(self) -> Module:
         if self.model is None:
@@ -129,6 +194,29 @@ class MLUModelRunner:
 
     def synchronize(self) -> None:
         torch.mlu.synchronize(self.device)
+
+    def empty_output(self):
+        from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT
+
+        return EMPTY_MODEL_RUNNER_OUTPUT
+
+    def execute_model(self, scheduler_output: SchedulerOutput):
+        if self.stage_adapter is not None:
+            return self.stage_adapter.execute_model(self, scheduler_output)
+        raise NotImplementedError("Native MLU execution requires a GR stage adapter")
+
+    def sample_tokens(self, grammar_output):
+        if self.stage_adapter is not None:
+            return self.stage_adapter.sample_tokens(self, grammar_output)
+        raise NotImplementedError("Native MLU execution requires a GR stage adapter")
+
+    def graph_status(self) -> dict[str, Any]:
+        return {"mode": "eager"}
+
+    def gr_graph_status(self) -> dict[str, Any]:
+        if self.stage_adapter is not None:
+            return self.stage_adapter.graph_status(self)
+        return self.graph_status()
 
     def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
         from vllm.config import get_layers_from_vllm_config
@@ -178,7 +266,7 @@ class MLUModelRunner:
         self,
         input_ids: torch.Tensor,
         position_ids: torch.Tensor,
-        metadata: MLUAttentionMetadata,
+        metadata: MLUAttentionMetadata | BeamDecodeMetadata,
     ) -> torch.Tensor:
         from vllm.config import CUDAGraphMode, set_current_vllm_config
         from vllm.forward_context import set_forward_context
@@ -215,7 +303,9 @@ class MLUModelRunner:
         token_ids: tuple[int, ...] | torch.Tensor,
         positions: tuple[int, ...] | torch.Tensor,
         logits_indices: tuple[int, ...],
-        metadata: MLUAttentionMetadata,
+        metadata: MLUAttentionMetadata | BeamDecodeMetadata,
+        *,
+        logits_projection: LogitsProjection | None = None,
     ) -> torch.Tensor:
         from vllm.config import set_current_vllm_config
 
@@ -240,7 +330,11 @@ class MLUModelRunner:
         with torch.inference_mode(), set_current_vllm_config(self.vllm_config):
             hidden = self._forward_hidden(input_ids, position_ids, metadata)
             selected = hidden if indices is None else hidden.index_select(0, indices)
-            logits = self.get_model().compute_logits(selected)
+            logits = (
+                self.get_model().compute_logits(selected)
+                if logits_projection is None
+                else logits_projection(selected)
+            )
         if logits is None:
             raise RuntimeError("Single-rank MLU model did not produce logits")
         return logits
@@ -250,6 +344,9 @@ class MLUModelRunner:
         scheduler_output: SchedulerOutput,
         *,
         decode_token_ids: Mapping[str, int],
+        logits_projection: LogitsProjection | None = None,
+        output_request_ids: tuple[str, ...] | None = None,
+        prepare_prefix_table: PrefixTablePreparer | None = None,
     ) -> EagerStepOutput:
         """Execute the full native logical frame and return one logits row/request.
 
@@ -262,6 +359,13 @@ class MLUModelRunner:
         if cache is None:
             raise RuntimeError("MLU KV cache has not been initialized")
         states, batch = self.prepare_inputs(scheduler_output, decode_token_ids=decode_token_ids)
+        if output_request_ids is not None:
+            if len(output_request_ids) != len(batch.req_ids) or set(output_request_ids) != set(
+                batch.req_ids
+            ):
+                raise ValueError(
+                    "Output request IDs must be a permutation of scheduled request IDs"
+                )
         if batch.req_ids and not self._weights_valid:
             raise RuntimeError("Model weights are invalid; a complete model load is required")
         cache.apply_scheduler_updates(scheduler_output)
@@ -274,13 +378,27 @@ class MLUModelRunner:
             dtype=torch.int32,
             device=self.device,
         )
+        if prepare_prefix_table is not None:
+            prepare_prefix_table(batch.req_ids, batch.block_tables, block_table)
         slots = torch.tensor(batch.slot_mapping, dtype=torch.int32, device=self.device)
         metadata = MLUMetadataBuilder.build_native(
             batch.query_start_loc, batch.seq_lens, block_table, slots, self.device
         )
-        logits = self._forward(batch.token_ids, batch.positions, batch.logits_indices, metadata)
+        req_ids = batch.req_ids
+        logits_indices = batch.logits_indices
+        if output_request_ids is not None and output_request_ids != req_ids:
+            indices_by_request = dict(zip(req_ids, logits_indices, strict=True))
+            logits_indices = tuple(indices_by_request[rid] for rid in output_request_ids)
+            req_ids = output_request_ids
+        logits = self._forward(
+            batch.token_ids,
+            batch.positions,
+            logits_indices,
+            metadata,
+            logits_projection=logits_projection,
+        )
         self.requests = states
-        return EagerStepOutput(batch.req_ids, logits)
+        return EagerStepOutput(req_ids, logits)
 
     def profile_run(self) -> None:
         """Profile non-KV memory on a maximum-budget synthetic forward pass."""
@@ -326,6 +444,7 @@ class MLUModelRunner:
 
     def shutdown(self) -> None:
         self._weights_valid = False
+        self._gr_ready = False
         with ExitStack() as cleanup:
             cleanup.callback(setattr, self, "model", None)
             cleanup.callback(self.requests.clear)
@@ -336,3 +455,13 @@ class MLUModelRunner:
                 for name in self.kv_cache.caches:
                     if (layer := self._registered_layers.get(name, context.get(name))) is not None:
                         cleanup.callback(layer.bind_kv_cache, torch.empty(0))
+            if self.constraint_backend is not None:
+                cleanup.callback(setattr, self, "constraint_backend", None)
+                cleanup.callback(self.constraint_backend.close)
+            if self.beam_execution is not None:
+                if self.beam_provider is not None:
+                    cleanup.callback(self.beam_provider.close_attention, self)
+                cleanup.callback(setattr, self, "beam_execution", None)
+                cleanup.callback(self.beam_execution.close)
+            elif self.beam_provider is not None:
+                cleanup.callback(self.beam_provider.close_attention, self)
