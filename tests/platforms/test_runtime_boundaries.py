@@ -235,7 +235,7 @@ sys.path.insert(0, str(Path.cwd()))
 sys.modules["vllm_gr"] = None
 
 import torch
-from vllm_mlu_native.worker import model_runner, worker
+from vllm_mlu_native.worker import async_output, model_runner, worker
 
 assert Path(worker.__file__).resolve().is_relative_to(native)
 worker.torch = SimpleNamespace(

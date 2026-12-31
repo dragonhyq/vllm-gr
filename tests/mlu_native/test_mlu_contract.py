@@ -283,4 +283,4 @@ def test_mlu_gr_platform_probe_and_discovery() -> None:
     assert gr_platform.native_platform_type is MLUPlatform
     assert gr_platform.default_use_v2_model_runner is True
     assert gr_platform.requires_beam_only is True
-    assert gr_platform.get_gr_worker_cls() == WORKER_CLS
+    assert gr_platform.get_gr_worker_cls() == "vllm_gr.platforms.mlu.gr.worker.MLUGRWorker"

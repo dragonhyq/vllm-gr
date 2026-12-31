@@ -56,6 +56,13 @@ ASCEND_STAGE_FILES = (
     "vllm_gr/platforms/npu/gr/beam/runner.py",
 )
 
+MLU_STAGE_FILES = (
+    "vllm_mlu_native/worker/model_runner.py",
+    "vllm_gr/platforms/mlu/gr/platform.py",
+    "vllm_gr/platforms/mlu/gr/runner.py",
+    "vllm_gr/platforms/mlu/gr/beam/runner.py",
+)
+
 
 def group_files(changed_files: list[str]) -> dict[str, list[str]]:
     """Group production and test files and expand runner contract checks."""
@@ -76,6 +83,8 @@ def group_files(changed_files: list[str]) -> dict[str, list[str]]:
             groups["tests"].append(path)
     if any(path in ASCEND_STAGE_FILES for path in groups[""]):
         groups[""] = list(dict.fromkeys([*groups[""], *ASCEND_STAGE_FILES]))
+    if any(path in MLU_STAGE_FILES for path in groups[""]):
+        groups[""] = list(dict.fromkeys([*groups[""], *MLU_STAGE_FILES]))
     return groups
 
 
