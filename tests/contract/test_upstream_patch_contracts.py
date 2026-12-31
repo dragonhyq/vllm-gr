@@ -95,7 +95,7 @@ def test_common_and_selected_platform_patch_ownership_is_unique(
         for path in item["owner"].split(", "):
             if (
                 " and " not in path
-                and path.startswith(("vllm_gr/", "vllm_ascend_native/"))
+                and path.startswith(("vllm_gr/", "vllm_ascend_native/", "vllm_mlu_native/"))
                 and path.endswith(".py")
             ):
                 assert Path(path).is_file(), path

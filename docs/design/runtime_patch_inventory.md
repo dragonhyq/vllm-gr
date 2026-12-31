@@ -199,10 +199,9 @@ successful loop exit. A runtime failure or nonzero exit keeps its original statu
 The spawned entry exposes its delegate during `prepare_gr_engine_child()`.
 It restores cooperative outer wrappers afterwards. GR can replace a vendor
 entry only when the platform returns that exact callable. The default hook
-returns `None` and supports the native vLLM entry. MLU registers its hooks here.
-Native Ascend uses the standard vLLM process entry and reads GR settings
-directly from `additional_config`. Unsupported vendor targets fail before GR
-model loading.
+returns `None` and supports the native vLLM entry. Native Ascend and MLU use
+the standard vLLM process entry and read GR settings directly from
+`additional_config`. Unsupported vendor targets fail before GR model loading.
 
 At startup, Beam readiness requires a live EngineCore BatchQueue and at least two
 configured slots. A bounded queue must hold all configured slots.
@@ -248,10 +247,6 @@ cold Prefill on the next schedule. An unserviceable request finishes through
 the User KV admission failure path. The lifecycle publishes staged history
 only after the Worker has retired and the session has succeeded. A busy reset is rejected,
 and a failed native reset restores the directory pins.
-
-The MLU Beam scheduler combines the Cambricon scheduling policy with shared GR
-admission, dispatch metadata and retirement. The focused scheduler test covers
-the MLU selection and the Beam integration test exercises the live instance.
 
 Risk: `critical`; process roles: `engine_core`
 
@@ -307,23 +302,6 @@ retain the original behavior. Remove this compatibility hook when TorchNPU
 implements the native DeviceAllocator contract.
 
 Risk: `medium`; process roles: `main`, `engine_core`, `worker`
-
-### GR-PATCH-025 — MLU additional_config Filter
-
-Scope: `backend`; backend ID: `mlu`
-
-Owner: `vllm_gr/platforms/mlu/config_patch.py`
-
-Installer: `vllm_gr.platforms.mlu.config_patch.apply_mlu_config_patch`
-
-When the mapping contains GR transport keys, the vendor parser receives a
-shallow copy with only those keys removed. Non-mappings and native-only
-mappings reach the vendor unchanged. The paired vendor parser copies the
-mapping and does not cache the input config identity. Its indexer compatibility
-path can replace `attention_config`; the filter propagates that replacement to
-the live config without replacing its `additional_config` mapping.
-
-Risk: `high`; process roles: `main`, `engine_core`, `worker`
 
 ### GR-PATCH-026 - Ascend JIT model construction
 

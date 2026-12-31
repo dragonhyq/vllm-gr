@@ -4,7 +4,6 @@
 Setup script for vllm-gr with hardware-dependent installation.
 
 This setup.py routes CUDA, NPU, MLU and CPU dependencies without extras.
-Use VLLM_GR_TARGET_DEVICE=mlu when building for a prepared Cambricon runtime.
 """
 
 import logging
@@ -120,6 +119,15 @@ def detect_target_device() -> str:
                 if torch.npu.is_available():
                     logger.info("Detected NPU backend from torch")
                     _cached_device = "npu"
+                    return _cached_device
+            except Exception:
+                pass
+
+        if hasattr(torch, "mlu"):
+            try:
+                if torch.mlu.is_available():
+                    logger.info("Detected MLU backend from torch")
+                    _cached_device = "mlu"
                     return _cached_device
             except Exception:
                 pass

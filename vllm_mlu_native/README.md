@@ -26,5 +26,5 @@ From the repository root, run the host boundary and contract suites:
 
 ```bash
 python -m pytest --strict-test-levels tests/platforms/test_runtime_boundaries.py
-python -m pytest -c tests/mlu_native/pytest.ini -m 'cpu_test and l1' tests/mlu_native
+python -m pytest -c tests/mlu/pytest.ini -m 'cpu_test and l1' tests/mlu
 ```

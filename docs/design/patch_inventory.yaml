@@ -14,8 +14,7 @@ current_runtime:
   npu:
     vllm: 0.36.0
   mlu:
-    vllm: 0.34.0
-    vllm_mlu: 0.18.1
+    vllm: 0.36.0
 patches:
 - id: GR-PATCH-000
   scope: core
@@ -143,7 +142,7 @@ patches:
     The spawned entrypoint exposes its native delegate during prepare_gr_engine_child() and preserves any outer
     plugin wrapper that already wraps GR through __wrapped__.
     GR may replace only the native entry or the exact vendor callable returned by the child hook.
-    MLU prepares vendor startup. Native Ascend uses the standard vLLM process entry.
+    Native Ascend and MLU use the standard vLLM process entry.
     Beam readiness requires a live BatchQueue with at least two configured slots.
     Any finite capacity must be at least the configured queue size.
   validator_or_test:
@@ -180,15 +179,11 @@ patches:
     The Beam scheduler lifecycle supplies computed blocks and reclaims idle history during native allocation.
     If unused pages of the warm hit prevent a first Prefill allocation, it can replan once for cold Prefill.
     It publishes history after Worker retirement and preserves directory pins on failed native resets.
-    The per-engine MLU Beam scheduler composes the shared GR lifecycle with the Cambricon scheduling policy.
   validator_or_test:
   - tests/config/test_scheduler_selection.py
   - tests/v1/core/test_gr_waiting_queues.py
   - tests/v1/engine/test_gr_async_scheduler.py
   - tests/patch/test_patch_initialization.py::test_engine_patch_plan_keeps_native_scheduler_classes_unchanged
-  - tests/mlu/scheduler/test_mlu_scheduler.py
-  - tests/mlu/e2e/test_beam_reorder_mlu.py
-  - tools/mlu/probe_gr_startup.py
   - tests/v1/core/test_user_kv_cache.py
   - tests/v1/engine/test_gr_async_scheduler.py::test_user_kv_native_prefill_admission_restores_methods_on_failure
   - tests/v1/engine/test_gr_async_scheduler.py::test_user_kv_idle_eviction_retries_native_allocation_without_owner
@@ -257,24 +252,6 @@ patches:
   risk: medium
   contract: native-ascend-allocator-cleanup
   removal_condition: TorchNPU implements the native torch.accelerator DeviceAllocator contract
-- id: GR-PATCH-025
-  scope: backend
-  backend_id: mlu
-  owner: vllm_gr/platforms/mlu/config_patch.py
-  installer: vllm_gr.platforms.mlu.config_patch.apply_mlu_config_patch
-  activation: the selected MLU backend installs the filter before vendor configuration is parsed in the frontend, EngineCore, and Worker.
-    Only mappings with GR transport keys use a filtered shallow copy; preserve vendor attention_config replacement on the live engine config.
-  validator_or_test:
-  - tests/mlu/platforms/test_mlu_config_patch.py
-  - tests/mlu/platforms/test_mlu_runtime_contracts.py::test_mlu_backend_inventory_matches_declared_runtime
-  process_roles:
-  - main
-  - engine_core
-  - worker
-  target: vllm_mlu.mlu_config.MluConfig.from_vllm_config
-  risk: high
-  contract: mlu-config-additional-config-keys
-  removal_condition: Cambricon vLLM accepts GR transport keys in additional_config or exposes a separate config namespace
 - id: GR-PATCH-026
   scope: backend
   backend_id: ascend

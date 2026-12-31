@@ -4,7 +4,10 @@
 
 from __future__ import annotations
 
+import argparse
+import importlib.util
 import sys
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import patch
@@ -22,7 +25,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_gr.platforms.mlu.gr import register, require_v2_model_runner
+from vllm_gr.platforms.mlu import register, require_v2_model_runner
 from vllm_gr.platforms.mlu.gr.runtime import SUPPORTED_VLLM_VERSION, check_runtime
 from vllm_mlu_native.attention.backend import MLUAttentionBackend, MLUAttentionImpl
 from vllm_mlu_native.attention.kv_cache import PagedKVCache
@@ -38,15 +41,8 @@ def _make_fake_torch_mlu(*, available: bool = True) -> ModuleType:
 
 
 def test_register_auto_discovers_mlu_and_stays_isolated(monkeypatch: pytest.MonkeyPatch) -> None:
-    fake_mlu = SimpleNamespace(device_count=lambda: 1)
     monkeypatch.delenv("VLLM_PLUGINS", raising=False)
-    with (
-        patch.dict(sys.modules, {"torch_mlu": _make_fake_torch_mlu()}),
-        patch.object(torch, "mlu", fake_mlu, create=True),
-    ):
-        assert register() is None
-
-    monkeypatch.setenv("VLLM_PLUGINS", "vllm_gr_mlu")
+    fake_mlu = SimpleNamespace(device_count=lambda: 1)
     with (
         patch.dict(sys.modules, {"torch_mlu": _make_fake_torch_mlu()}),
         patch.object(torch, "mlu", fake_mlu, create=True),
@@ -64,7 +60,7 @@ def test_register_auto_discovers_mlu_and_stays_isolated(monkeypatch: pytest.Monk
 
 
 def test_register_rejects_missing_torch_mlu(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("VLLM_PLUGINS", "vllm_gr_mlu")
+    monkeypatch.delenv("VLLM_PLUGINS", raising=False)
     with patch.dict(sys.modules, {"torch_mlu": None}):
         assert register() is None
 
@@ -284,3 +280,36 @@ def test_mlu_gr_platform_probe_and_discovery() -> None:
     assert gr_platform.default_use_v2_model_runner is True
     assert gr_platform.requires_beam_only is True
     assert gr_platform.get_gr_worker_cls() == "vllm_gr.platforms.mlu.gr.worker.MLUGRWorker"
+
+
+def test_check_env_mlu_flag_and_setup_mlu_routing(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from vllm_gr.entrypoints.cli.check_env import CheckEnvSubcommand
+
+    fake_platform = SimpleNamespace(check_cli_environment=lambda: {"platform": "mlu"})
+    with (
+        patch("vllm_gr.platforms.mlu_platform_plugin", return_value="mlu_plugin"),
+        patch("vllm_gr.platforms.get_current_gr_platform", return_value=fake_platform),
+    ):
+        CheckEnvSubcommand.cmd(argparse.Namespace(npu=False, mlu=True))
+    assert "platform: mlu" in capsys.readouterr().out
+
+    with (
+        patch("vllm_gr.platforms.mlu_platform_plugin", return_value=None),
+        pytest.raises(RuntimeError, match="--mlu requires the native MLU platform"),
+    ):
+        CheckEnvSubcommand.cmd(argparse.Namespace(npu=False, mlu=True))
+
+    repo_root = Path(__file__).resolve().parents[2]
+    spec = importlib.util.spec_from_file_location("vllm_gr_setup_mlu", repo_root / "setup.py")
+    assert spec and spec.loader
+    setup_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(setup_mod)
+    assert "mlu" in setup_mod._VALID_DEVICES
+    monkeypatch.setattr(setup_mod, "_cached_device", None)
+    monkeypatch.setenv("VLLM_GR_TARGET_DEVICE", "mlu")
+    assert setup_mod.detect_target_device() == "mlu"
+    reqs = setup_mod.get_install_requires()
+    assert any(r.startswith("vllm==") for r in reqs)
+    assert not any("vllm-mlu" in r or "vllm_mlu" in r for r in reqs)

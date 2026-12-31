@@ -79,9 +79,7 @@ for module_name in (
     "vllm_ascend",
     "vllm_mlu",
     "vllm_musa",
-    "vllm_gr.platforms.mlu.platform",
     "vllm_gr.platforms.musa.platform",
-    "vllm_gr.v1.worker.mlu.worker",
     "vllm_gr.v1.attention.backends.beam_attn_gpu",
     "vllm_ascend_native.runtime.runtime",
     "vllm_ascend_native.attention.kv_cache",
@@ -222,9 +220,8 @@ blocked = (
     "vllm_mlu_native.runtime.runtime",
     "vllm_mlu_native.attention.kv_cache",
     "vllm_mlu_native.worker.model_runner",
-    "vllm_gr.platforms.mlu.platform",
-    "vllm_gr.platforms.mlu.config_patch",
-    "vllm_gr.v1.worker.mlu.worker",
+    "vllm_gr.platforms.mlu.gr.platform",
+    "vllm_gr.platforms.mlu.gr.worker",
 )
 
 def reject_ascend(event, args):
@@ -460,8 +457,7 @@ unexpected = [
     name for name in sys.modules
     if name.startswith((
         "vllm_gr.v1.worker.cuda.", "vllm_gr.platforms.npu.",
-        "vllm_gr.v1.worker.mlu.", "vllm_gr.platforms.mlu",
-        "vllm_ascend_native.", "vllm_mlu_native.",
+        "vllm_gr.platforms.mlu.", "vllm_ascend_native.", "vllm_mlu_native.",
     ))
     or name.partition(".")[0] in ("torch_npu", "torch_mlu", "vllm_mlu")
 ]

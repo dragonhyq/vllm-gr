@@ -13,7 +13,7 @@ pytestmark = [pytest.mark.l2, pytest.mark.mlu_test]
 
 
 def test_native_worker_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("VLLM_PLUGINS", "vllm_gr_mlu")
+    monkeypatch.delenv("VLLM_PLUGINS", raising=False)
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     monkeypatch.setenv("TRANSFORMERS_OFFLINE", "1")
     pytest.importorskip("torch_mlu")

@@ -161,39 +161,18 @@ constraints for each optimization.
 
 <a id="mlu-beam-profile"></a>
 
-MLU selects [MLUGRModelRunner](../../../vllm_gr/v1/worker/mlu/model_runner.py)
-through the vendor ModelRunner V2 factory. The built-in Beam path in this
-integration is eager BF16, with one request, a single Trie, three generated
-tokens, and width four. Leave `gr.result_width` unset: this configuration
-returns up to four sequences and does not support a separate result width.
-Set `enforce_eager=True`, `gr.worker_decision: true`, and `gr.head_slice: 0`.
-Disable both graphs with `gr.beam_graph_enabled: false` and
-`gr.prefill_graph_enabled: false`. The MLU build uses the prepared
-[vendor runtime](../../getting_started/installation.md#mlu-runtime).
-
-In an MLU child, `prepare_gr_engine_child()` imports `vllm_mlu.mlu_hijack`
-and installs the [GR key filter](../../../vllm_gr/platforms/mlu/config_patch.py)
-on `MluConfig.from_vllm_config` before routing the process entry. Ordinary
-engines still call the vendor entry. A single-rank GR engine constructs
-`GREngineCoreProc` directly. MLU inherits the no-op `prepare_gr_core_config`
-because the integration needs the filter whenever the vendor parses the
-configuration. Calling the parser eagerly would run it an extra time and
-can change the attention configuration.
-
-This relies on the pinned vendor entry having no additional single-rank
-initialization before Core construction. The host tests cover import order
-and routing only. Verify that assumption against the installed
-`vllm-mlu` wrapper and smoke-test both an ordinary and a GR child on MLU.
-If the wrapper performs required initialization, reproduce that step in
-`MLUGRPlatform.prepare_gr_core_config` before bypassing it.
-
-[MLUGRAsyncScheduler](../../../vllm_gr/v1/core/sched/mlu_scheduler.py) composes
-the GR scheduler mixin with the vendor's asynchronous scheduler. GR selects
-this class per Beam engine. The composition preserves the vendor's
-`SchedulerWithProfiler.schedule` and asynchronous placeholder updates.
-Startup and admission require a native EngineCore batch queue with at least
-two configured slots. A bounded queue must be able to hold all configured
-slots. Restart the MLU engine to load a different Catalog.
+MLU uses an independent native backend shipped alongside `vllm_gr`.
+[MLUGRWorker](../../../vllm_gr/platforms/mlu/gr/worker.py) inherits single-rank
+CNCL initialization, device checks, and KV budgeting from
+[MLUWorker](../../../vllm_mlu_native/worker/worker.py). It supplies the stage
+adapter, model capabilities, and constraint provider to one
+[MLUModelRunner](../../../vllm_mlu_native/worker/model_runner.py).
+The [GR graph adapter](../../../vllm_gr/platforms/mlu/gr/graph.py) resolves
+capture settings into [MLUGraphManager](../../../vllm_mlu_native/graph/manager.py),
+which owns MLU Graph capture, replay, and teardown. The
+[native MLU package](../../../vllm_mlu_native/README.md) runs without importing
+`vllm_gr` or `vllm_mlu`. Native MLU uses the standard vLLM process entry and
+shared GR async scheduler.
 
 Offline shutdown still drops the engine and runs GC in `GRLLM`. The platform
 then handles idle allocator cache. A separate MLU EngineCore owns its cleanup.
