@@ -44,6 +44,7 @@ class MLUGRPlatform(GRPlatform, MLUPlatform):
     supports_unconstrained = True
     supports_dynamic_width = True
     supports_sid_stage_vocab = True
+    supports_online_trie_reload = True
 
     def get_gr_worker_cls(self) -> str:
         return "vllm_gr.platforms.mlu.gr.worker.MLUGRWorker"

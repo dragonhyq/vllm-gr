@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import gc
 from abc import abstractmethod
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Protocol
@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
 
     from ..attention.backend import BeamDecodeMetadata, MLUAttentionMetadata
+    from ..graph.manager import MLUGraphManager
 
 
 LogitsProjection = Callable[[torch.Tensor], torch.Tensor]
@@ -37,6 +38,20 @@ class EagerStepOutput:
     logits: torch.Tensor | None
 
 
+WeightStorageSignature = tuple[
+    tuple[str, int, torch.Size, tuple[int, ...], torch.dtype, torch.device], ...
+]
+
+
+def _weight_storage_signature(model: Module | None) -> WeightStorageSignature | None:
+    if not isinstance(model, torch.nn.Module):
+        return None
+    return tuple(
+        (name, tensor.data_ptr(), tensor.shape, tensor.stride(), tensor.dtype, tensor.device)
+        for name, tensor in (*model.named_parameters(), *model.named_buffers())
+    )
+
+
 class ConstraintProvider(Protocol):
     """Integration callbacks. The runner owns the allocated resources."""
 
@@ -47,6 +62,8 @@ class ConstraintProvider(Protocol):
 class BeamSession(Protocol):
     @property
     def session(self) -> object | None: ...
+    def assert_drained(self) -> None: ...
+    def refresh_projection_weights(self) -> None: ...
     def suffix_memory_bytes(self) -> int: ...
     def close(self) -> None: ...
 
@@ -91,6 +108,7 @@ class MLUModelRunner:
         self.requests: dict[str, RequestState] = {}
         self.beam_execution: BeamSession | None = None
         self.constraint_backend: ConstraintResource | None = None
+        self.graph_manager: MLUGraphManager | None = None
         self._weights_valid = False
         self._registered_layers: dict[str, Any] = {}
         self._gr_ready = False
@@ -187,6 +205,58 @@ class MLUModelRunner:
             sid_token_ids=sid_token_ids,
         )
 
+    def graph_reserved_bytes(self) -> int:
+        if self.graph_manager is None:
+            return 0
+        return self.graph_manager.reserved_bytes(self.get_kv_cache_layer_configs())
+
+    def capture_startup_graphs(self) -> None:
+        if self.graph_manager is not None:
+            self.graph_manager.capture_startup()
+
+    @torch.inference_mode()
+    def reload_weights(
+        self,
+        weights_iterator: Iterable[tuple[str, torch.Tensor]] | None = None,
+        weights_path: str | None = None,
+        is_checkpoint_format: bool = True,
+    ) -> None:
+        """Reload model weights in place."""
+        from vllm.model_executor.model_loader.reload.inplace import reload_weights
+
+        if not self._weights_valid:
+            raise RuntimeError("Model weights are invalid; a complete model load is required")
+        if self.beam_execution is not None:
+            self.beam_execution.assert_drained()
+        self._weights_valid = False
+        graphs = self.graph_manager
+        signature = None
+        if graphs is not None:
+            signature = _weight_storage_signature(self.model)
+            if signature is None:
+                graphs.close()
+            else:
+                self.synchronize()
+        try:
+            reload_weights(
+                self.vllm_config, self.model, weights_iterator, weights_path, is_checkpoint_format
+            )
+            if self.beam_execution is not None:
+                self.beam_execution.refresh_projection_weights()
+            self.synchronize()
+            self.requests.clear()
+            if graphs is not None and (
+                signature is None or signature != _weight_storage_signature(self.model)
+            ):
+                if signature is not None:
+                    graphs.close()
+                self.capture_startup_graphs()
+        except BaseException:
+            if graphs is not None and signature is not None:
+                graphs.close()
+            raise
+        self._weights_valid = True
+
     def get_model(self) -> Module:
         if self.model is None:
             raise RuntimeError("MLU model has not been loaded")
@@ -211,7 +281,9 @@ class MLUModelRunner:
         raise NotImplementedError("Native MLU execution requires a GR stage adapter")
 
     def graph_status(self) -> dict[str, Any]:
-        return {"mode": "eager"}
+        if self.graph_manager is None:
+            return {"mode": "eager"}
+        return self.graph_manager.status()
 
     def gr_graph_status(self) -> dict[str, Any]:
         if self.stage_adapter is not None:
@@ -328,7 +400,13 @@ class MLUModelRunner:
             None if all_rows else torch.tensor(logits_indices, dtype=torch.long, device=self.device)
         )
         with torch.inference_mode(), set_current_vllm_config(self.vllm_config):
-            hidden = self._forward_hidden(input_ids, position_ids, metadata)
+            hidden = (
+                self.graph_manager.replay(input_ids, position_ids, metadata)
+                if self.graph_manager is not None
+                else None
+            )
+            if hidden is None:
+                hidden = self._forward_hidden(input_ids, position_ids, metadata)
             selected = hidden if indices is None else hidden.index_select(0, indices)
             logits = (
                 self.get_model().compute_logits(selected)
@@ -455,6 +533,9 @@ class MLUModelRunner:
                 for name in self.kv_cache.caches:
                     if (layer := self._registered_layers.get(name, context.get(name))) is not None:
                         cleanup.callback(layer.bind_kv_cache, torch.empty(0))
+            if self.graph_manager is not None:
+                cleanup.callback(setattr, self, "graph_manager", None)
+                cleanup.callback(self.graph_manager.close)
             if self.constraint_backend is not None:
                 cleanup.callback(setattr, self, "constraint_backend", None)
                 cleanup.callback(self.constraint_backend.close)
