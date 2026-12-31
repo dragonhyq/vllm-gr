@@ -17,6 +17,7 @@ pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
 _ROOT = Path(__file__).resolve().parents[2] / "vllm_gr"
 _ASCEND = _ROOT.parent / "vllm_ascend_native"
+_MLU = _ROOT.parent / "vllm_mlu_native"
 
 
 _VENDORS = {"cuda", "npu", "ascend", "musa", "mlu", "rocm"}
@@ -77,10 +78,10 @@ def test_model_features_do_not_name_backends() -> None:
             assert field.split("_")[0] not in _VENDORS
 
 
-def test_native_ascend_backend_does_not_import_gr_adapter() -> None:
-    assert (_ASCEND / "worker" / "worker.py").is_file()
+def _assert_native_backend_does_not_import_gr_adapter(native_root: Path) -> None:
+    assert (native_root / "worker" / "worker.py").is_file()
     violations = []
-    for path in _ASCEND.rglob("*.py"):
+    for path in native_root.rglob("*.py"):
         package = ".".join(path.parent.relative_to(_ROOT.parent).parts)
         tree = ast.parse(path.read_text(encoding="utf-8"))
         loaders = {"__import__", "import_module"}
@@ -112,8 +113,16 @@ def test_native_ascend_backend_does_not_import_gr_adapter() -> None:
             for name in names:
                 if name.split(".")[0] == "vllm_gr":
                     line = getattr(node, "lineno", 0)
-                    violations.append(f"{path.relative_to(_ASCEND)}:{line}: {name}")
+                    violations.append(f"{path.relative_to(native_root)}:{line}: {name}")
     assert not violations, violations
+
+
+def test_native_ascend_backend_does_not_import_gr_adapter() -> None:
+    _assert_native_backend_does_not_import_gr_adapter(_ASCEND)
+
+
+def test_native_mlu_backend_does_not_import_gr_adapter() -> None:
+    _assert_native_backend_does_not_import_gr_adapter(_MLU)
 
 
 def test_native_ascend_runners_import_without_gr_adapter(tmp_path: Path) -> None:
@@ -195,6 +204,93 @@ def test_native_ascend_owns_model_admission() -> None:
     model = SimpleNamespace(hf_config=SimpleNamespace(), quantization=None, dtype=torch.bfloat16)
     config: Any = SimpleNamespace(model_config=model)
     runner = AscendModelRunner(config, torch.device("cpu"))
+    for name in ("qwen3", "qwen3_moe"):
+        model.hf_config.model_type = name
+        runner._validate_model()
+    model.hf_config.model_type = "unknown"
+    with pytest.raises(NotImplementedError):
+        runner._validate_model()
+    model.hf_config.model_type = "qwen3"
+    model.quantization = "awq"
+    with pytest.raises(NotImplementedError):
+        runner._validate_model()
+
+
+def test_native_mlu_runners_import_without_gr_adapter(tmp_path: Path) -> None:
+    (tmp_path / _MLU.name).symlink_to(_MLU, target_is_directory=True)
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+from contextlib import nullcontext
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+native = Path("vllm_mlu_native").resolve()
+sys.path[:] = [p for p in sys.path if Path(p).resolve() != native.parent]
+sys.path.insert(0, str(Path.cwd()))
+sys.modules["vllm_gr"] = None
+
+import torch
+from vllm_mlu_native.worker import model_runner, worker
+
+assert Path(worker.__file__).resolve().is_relative_to(native)
+worker.torch = SimpleNamespace(
+    device=lambda *args: torch.device("cpu"),
+    mlu=Mock(),
+    distributed=Mock(is_initialized=lambda: False, get_backend=lambda: "cncl"),
+)
+worker.set_current_vllm_config = lambda config: nullcontext()
+worker.is_workspace_manager_initialized = lambda: False
+for name in (
+    "check_runtime", "check_device", "install_mlu_triton_compat", "set_random_seed",
+    "init_distributed_environment", "ensure_model_parallel_initialized",
+    "destroy_distributed_environment", "destroy_model_parallel",
+    "mlu_memory_snapshot", "request_memory", "init_workspace_manager", "reset_workspace_manager",
+):
+    setattr(worker, name, Mock())
+
+config = SimpleNamespace(additional_config={}, use_v2_model_runner=True)
+with patch.object(worker.WorkerBase, "__init__", return_value=None):
+    instance = worker.MLUWorker(config, 0, 0, "local")
+instance.vllm_config = config
+instance.parallel_config = SimpleNamespace(
+    tensor_parallel_size=1, pipeline_parallel_size=1, data_parallel_size=1,
+    prefill_context_parallel_size=1, decode_context_parallel_size=1,
+    enable_expert_parallel=False, assigned_physical_gpu_ids=None,
+)
+instance.model_config = SimpleNamespace(seed=0)
+instance.cache_config = Mock()
+instance.rank = instance.local_rank = 0
+instance.current_platform = Mock()
+instance.distributed_init_method = "local"
+instance.device = None
+instance.init_device()
+assert isinstance(instance.model_runner, model_runner.MLUModelRunner)
+instance.shutdown()
+instance.shutdown()
+assert instance.model_runner is instance.device is None
+worker.reset_workspace_manager.assert_called_once_with()
+worker.destroy_distributed_environment.assert_called_once_with()
+""",
+        ],
+        cwd=tmp_path,
+        env={**os.environ, "VLLM_PLUGINS": ""},
+        check=True,
+    )
+
+
+def test_native_mlu_owns_model_admission() -> None:
+    import torch
+
+    from vllm_mlu_native.worker.model_runner import MLUModelRunner
+
+    model = SimpleNamespace(hf_config=SimpleNamespace(), quantization=None, dtype=torch.bfloat16)
+    config: Any = SimpleNamespace(model_config=model)
+    runner = MLUModelRunner(config, torch.device("cpu"))
     for name in ("qwen3", "qwen3_moe"):
         model.hf_config.model_type = name
         runner._validate_model()

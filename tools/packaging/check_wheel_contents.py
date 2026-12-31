@@ -22,7 +22,8 @@ def package_files(wheel: Path) -> set[str]:
         return {
             name
             for name in archive.namelist()
-            if name.startswith(("vllm_gr/", "vllm_ascend_native/")) and not name.endswith("/")
+            if name.startswith(("vllm_gr/", "vllm_ascend_native/", "vllm_mlu_native/"))
+            and not name.endswith("/")
         }
 
 

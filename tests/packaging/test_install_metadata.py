@@ -369,6 +369,10 @@ def package_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         "vllm_ascend_native/__init__.py",
         "vllm_ascend_native/runtime/runtime.py",
         "vllm_ascend_native/UPSTREAM.md",
+        "vllm_gr/platforms/mlu/gr/runtime.py",
+        "vllm_mlu_native/__init__.py",
+        "vllm_mlu_native/runtime/runtime.py",
+        "vllm_mlu_native/README.md",
     ):
         target = source / name
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -474,6 +478,8 @@ def test_sdist_wheel_metadata(
     with zipfile.ZipFile(wheel) as wheel_archive:
         assert "vllm_ascend_native/runtime/runtime.py" in wheel_archive.namelist()
         assert "vllm_ascend_native/UPSTREAM.md" in wheel_archive.namelist()
+        assert "vllm_mlu_native/runtime/runtime.py" in wheel_archive.namelist()
+        assert "vllm_mlu_native/README.md" in wheel_archive.namelist()
         metadata_path = next(
             name for name in wheel_archive.namelist() if name.endswith("/METADATA")
         )
@@ -506,8 +512,8 @@ def test_sdist_wheel_metadata(
 
 
 def _prepare_wheel_smoke_source(source: Path) -> None:
-    # The smoke script checks files in both installed packages.
-    for package in ("vllm_gr", "vllm_ascend_native"):
+    # The smoke script checks files in all installed packages.
+    for package in ("vllm_gr", "vllm_ascend_native", "vllm_mlu_native"):
         shutil.copytree(
             REPO_ROOT / package,
             source / package,

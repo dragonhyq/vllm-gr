@@ -70,7 +70,7 @@ def group_files(changed_files: list[str]) -> dict[str, list[str]]:
             groups[CUDA_STAGE_GROUP] = list(CUDA_STAGE_FILES)
         elif not path.endswith((".py", ".pyi")) or path.startswith(GENERATED_GRPC_PREFIX):
             continue
-        elif path.startswith(("vllm_gr/", "vllm_ascend_native/")):
+        elif path.startswith(("vllm_gr/", "vllm_ascend_native/", "vllm_mlu_native/")):
             groups[""].append(path)
         elif path.startswith("tests/"):
             groups["tests"].append(path)
